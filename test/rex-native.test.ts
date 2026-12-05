@@ -40,9 +40,15 @@ else if (command === 'api' && sub === 'call' && args[4] === 'session.new_window'
   const wrapper = spawnSync(file, argv, { cwd: block.options.cwd, env: {...process.env, REX_BLOCK: 'block:child'} });
   if (wrapper.status !== 0) process.exit(94);
   response = { window_id: 'window:child', block_ids: ['block:child'] };
-} else if (command === 'block' && sub === 'close' && args.at(-1) === 'block:child') response = {};
-else if (command === 'block' && sub === 'ls') response = { blocks: [{ block_id: 'block:parent' },
-  ...(existsSync(process.env.HOME + '/retain-child') ? [{ block_id: 'block:child' }] : [])] };
+} else if (command === 'block' && sub === 'close' && args.at(-1) === 'block:child') {
+  if (existsSync(process.env.HOME + '/manually-closed')) process.exit(3);
+  response = {};
+} else if (command === 'api' && sub === 'call' && args[2] === 'target.resolve') {
+  const query = JSON.parse(args.at(-1)).queries[0];
+  response = { results: [existsSync(process.env.HOME + '/retain-child')
+    ? { query, status: 'resolved', target: { kind: 'session', session_id: 'session:fixture' } }
+    : { query, status: 'not_found' }] };
+}
 else process.exit(95);
 console.log(JSON.stringify(response));
 `, { mode: 0o700 });
@@ -79,7 +85,14 @@ console.log(JSON.stringify(response));
   assert.equal(observeRexNativeExit({ ...spec, block: 'block:wrong' }), undefined);
   assert.equal(observeRexNativeExit(spec, () => {}), undefined, 'live original process prevents a green outcome');
   assert.equal(observeRexNativeExit({ ...spec, exit: `${spec.exit}.missing` })?.output, undefined, 'process absence alone is not a normal exit');
-  const result = await __test__.watchSubagent(running, new AbortController().signal, { visibleInterval: 5 });
+  // Simulate an old job whose original wrapper is still running on the first two observations.
+  running.startTime -= 6 * 60_000;
+  let probes = 0;
+  const result = await __test__.watchSubagent(running, new AbortController().signal, {
+    visibleInterval: 5,
+    processProbe(pid, signal) { if (++probes > 2) process.kill(pid, signal); },
+  });
+  assert.equal(running.terminationRequestState, undefined, 'job age must not request cancellation');
   assert.equal(result.exitCode, 0, result.nativeDiagnostics);
   assert.equal(result.summary, '  exact output\n\n');
   assert.equal(result.nativeDiagnostics, 'Native stderr:   exact stderr\n\n');
@@ -97,6 +110,20 @@ console.log(JSON.stringify(response));
   assert.equal(interrupted.exitCode, 1);
   assert.equal(interrupted.outputCapture?.complete, false);
   assert.equal(interrupted.summary, '  exact output\n\n');
+
+  const manuallyClosed = await __test__.launchSubagent(params, ctx, { nativeDefinition: { definition, definitionSha256: 'fixture' } as any });
+  rmSync(manuallyClosed.rexNativeExitFile!);
+  const closedMarker = join(root, 'manually-closed');
+  writeFileSync(closedMarker, '');
+  __test__.registerRunningSubagent({ events: { emit() {} } } as any, manuallyClosed);
+  t.after(() => __test__.releaseRunningSubagent(manuallyClosed.id));
+  const closed = await __test__.watchSubagent(manuallyClosed, new AbortController().signal, { visibleInterval: 5 });
+  assert.equal(closed.exitCode, 1);
+  assert.equal(closed.completion?.execution, 'transport-failure');
+  assert.equal(closed.outputCapture?.complete, false);
+  assert.equal(closed.summary, '  exact output\n\n');
+  assert.equal(__test__.runningSubagents.has(manuallyClosed.id), false);
+  rmSync(closedMarker);
 
   writeFileSync(join(root, 'retain-child'), '');
   const retained = await __test__.launchSubagent(params, ctx, { nativeDefinition: { definition, definitionSha256: 'fixture' } as any });

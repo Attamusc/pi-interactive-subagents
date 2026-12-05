@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { observeRexBlock, resolveRexConnection } from "../../pi-extension/subagents/rex.ts";
+import { closeRexChild, observeRexBlock, resolveRexConnection } from "../../pi-extension/subagents/rex.ts";
 
 // Own the server as well as the test panes: the user's server is never a CLI target.
 test("Rex: Pi placements and lifecycle, blocked status, and a one-shot Claude fixture", { skip: process.env.PI_TEST_REX_LIVE !== "1", timeout: 50000 }, async () => {
@@ -159,6 +159,7 @@ printf '  native fixture stderr\n\n' >&2
     send(resumed.block, "fixture question");
     await childFact("question", resumed.pid);
     const connection = await resolveRexConnection({ REX_BLOCK: anchor, REX_SERVER: endpoint, PI_SUBAGENT_REX_BIN: rex });
+    await closeRexChild({ ...connection, block: background.block_id });
     const wrapper = json("block", "call", "-s", session!, "-b", resumed.block, "process").child;
     const observe = await observeRexBlock({ ...connection, block: resumed.block }, wrapper.pid);
     if (!observe?.blocked) for (const method of ["process", "program_status"]) {
@@ -179,6 +180,7 @@ printf '  native fixture stderr\n\n' >&2
     assert.equal(review.runner, "claude");
     assert.equal(review.exitCode, 0, review.nativeDiagnostics);
     assert.equal(review.capabilities.resume, "unsupported");
+    assert.equal(review.capabilities.timeout, "unsupported");
     assert.equal(review.capabilities.termination, "herdr-pane-close");
     assert.equal(readFileSync(review.outputFile, "utf8"), "  native fixture finding\n\n");
     assert.equal(review.nativeDiagnostics, "Native stderr:   native fixture stderr\n\n");

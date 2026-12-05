@@ -60,7 +60,7 @@ import { nativeSessionRecords, NATIVE_SESSION_ENTRY, type NativeSessionEntry } f
 import { prepareNativeJob, buildNativeCaptureCommand, readNativeCapture, readNativePartialCapture, probeNativeEntry, type NativeEntryProof, type NativeCapturePaths } from "./native-job.ts";
 const copilotJobCapabilities = sharedCopilotJobCapabilities;
 import { getCoreTerminal, CoreRpcError, killCoreTerminal, removeCoreTerminal, sendCoreEscape, readCoreScreen, reconcileCoreRun, CoreLaunchUnconfirmed, type CoreHostRef } from "./herdr-core.ts";
-import { closeRexChild, launchRexChild, observeRexBlock, requireRexNode, resolveRexConnection, rexTaskLabel, RexLaunchUnconfirmed, sendRexEscape, type RexBlockObservation, type RexConnection, type RexHostRef } from "./rex.ts";
+import { closeRexChild, isRexBlockAbsent, launchRexChild, observeRexBlock, requireRexNode, resolveRexConnection, rexTaskLabel, RexLaunchUnconfirmed, sendRexEscape, type RexBlockObservation, type RexConnection, type RexHostRef } from "./rex.ts";
 
 import {
   getNewEntries,
@@ -580,7 +580,7 @@ function formatWidgetRightLabel(snapshot: StatusSnapshot): string {
   return ` stalled${detail}${duration} `;
 }
 
-const rexNativeCapabilities = { ...claudeJobCapabilities, termination: "herdr-pane-close", timeout: "process-deadline", resume: "unsupported" } as const satisfies AgentRunCapabilities;
+const rexNativeCapabilities = { ...claudeJobCapabilities, termination: "herdr-pane-close", resume: "unsupported" } as const satisfies AgentRunCapabilities;
 
 type PresentableResult = Pick<
   SubagentResult,
@@ -2152,6 +2152,7 @@ function nativeHostEvidence(running: RunningSubagent): SubagentResult['hostEvide
 }
 
 function removeRexNativeBlock(running: RunningSubagent): Promise<void> {
+  if (running.rexNativeRemoved) return Promise.resolve();
   // Keep a rejected promise: submission may have reached Rex. Never retry an ambiguous close.
   running.rexClose ??= closeRexChild(running.rexHost!).then(() => { running.rexNativeRemoved = true; });
   return running.rexClose;
@@ -2160,14 +2161,16 @@ function removeRexNativeBlock(running: RunningSubagent): Promise<void> {
 async function observeRexNative(running: RunningSubagent): Promise<void> {
   const host = running.rexHost!;
   recordNativeEvidence(running, { kind: "host-started", hostRef: host.block });
-  const deadline = running.startTime + 5 * 60_000;
   for (;;) {
     try {
       const observed = observeRexNativeExit({ block: host.block, runId: running.runId, start: running.rexProcess!.wrapperStartFile,
         exit: running.rexNativeExitFile!, capture: running.nativeCapturePaths! }, running.nativeProcessProbe, running.nativeCaptureRead);
-      if (observed?.output || (observed && running.rexNativeRemoved && running.nativeState!.control.status !== "none")) {
+      if (observed && !observed.output && !running.nativeStopDeadline && await isRexBlockAbsent(host)) {
+        running.rexNativeRemoved = true;
+      }
+      if (observed?.output || (observed && running.rexNativeRemoved)) {
         running.nativeEntryProof = observed.entry;
-        await withinNativeStopBudget(removeRexNativeBlock(running), nativeStopDeadline(running));
+        if (!running.rexNativeRemoved) await withinNativeStopBudget(removeRexNativeBlock(running), nativeStopDeadline(running));
         running.nativeCapture = observed.output;
         if (!observed.output) {
           try { running.nativePartialCapture = readNativePartialCapture(running.nativeCapturePaths!); } catch {}
@@ -2178,18 +2181,15 @@ async function observeRexNative(running: RunningSubagent): Promise<void> {
         return;
       }
       if (observed && !running.nativeStopDeadline) throw new Error("Original Rex wrapper and native entry are absent, but no correlated wrapper exit was captured");
-      if (!running.nativeStopDeadline && Date.now() >= deadline) {
-        await withinNativeStopBudget(requestNativeStop(running, "abort"), nativeStopDeadline(running));
-      }
       if (running.nativeStopDeadline && Date.now() >= running.nativeStopDeadline) throw new Error("Rex native stop budget expired; original process closure unconfirmed");
       // Rex's Pi OSC status is not evidence about Claude auth or permissions.
-      // Native print jobs get no input from this observer; the deadline bounds a stalled job.
+      // Like Core, this observer never imposes a job deadline or submits input.
     } catch (error) {
       running.nativeDiagnostic = recordCoreCleanupFailure(running, error);
       try { running.nativePartialCapture = readNativePartialCapture(running.nativeCapturePaths!); } catch {}
       return;
     }
-    const remaining = Math.max(0, (running.nativeStopDeadline ?? deadline) - Date.now());
+    const remaining = running.nativeStopDeadline === undefined ? Infinity : Math.max(0, running.nativeStopDeadline - Date.now());
     await new Promise(resolve => setTimeout(resolve, Math.min(running.nativePollInterval ?? 1000, remaining)));
   }
 }
@@ -2349,7 +2349,8 @@ async function watchNativeSubagent(running: RunningSubagent, signal: AbortSignal
   let projection = projectAgentRunStatus(running.nativeState!);
   const captured = running.nativeCapture ?? running.nativePartialCapture;
   const output = captured?.output ?? "";
-  if (projection.terminal && projection.disposition !== "pending" && (running.nativeCapture || (running.nativeEntryProof?.state === "absent" && running.nativeState!.control.status !== "none"))) {
+  if (projection.terminal && projection.disposition !== "pending" && (running.nativeCapture
+    || (running.nativeEntryProof?.state === "absent" && (running.rexNativeRemoved || running.nativeState!.control.status !== "none")))) {
     try { await closeOwnedSubagent(running); releaseRunningSubagent(running.id); }
     catch (error) {
       running.nativeDiagnostic = recordCoreCleanupFailure(running, error);

@@ -72,20 +72,34 @@ test("a moved Rex parent cannot launch a background tab in a stale session", asy
   assert.equal(commands.length, 2);
 });
 
+const missingChild = { results: [{ query: child, status: "not_found" }] };
+const foundChild = { results: [{ query: child, status: "resolved", target: { kind: "session", session_id: "session:moved" } }] };
+
+test("a rejected close accepts exact server-wide absence but does not close a moved child", async () => {
+  const host = { ...connection, block: child };
+  const closeRejected = new Error("target not found in original session");
+  const absent = fake([identity, closeRejected, identity, missingChild, identity]);
+  await closeRexChild(host, absent.run);
+  assert.equal(absent.commands.filter(cmd => cmd[0] === "block" && cmd[1] === "close").length, 1);
+  const moved = fake([identity, closeRejected, identity, foundChild, identity]);
+  await assert.rejects(() => closeRexChild(host, moved.run), /removal unconfirmed/);
+  assert.equal(moved.commands.filter(cmd => cmd[0] === "block" && cmd[1] === "close").length, 1);
+});
+
 test("Escape targets only the captured child; close requires separate removal evidence", async () => {
-  const { run, commands } = fake([identity, {}, identity, {}, { blocks: [{ block_id: parent }] }, identity]);
+  const { run, commands } = fake([identity, {}, identity, {}, identity, missingChild, identity]);
   const host = { ...connection, block: child };
   await sendRexEscape(host, run);
   await closeRexChild(host, run);
   assert.deepEqual(commands.filter(cmd => cmd[0] !== "whoami"), [
     ["send-key", "-s", session, "-b", child, "escape"],
     ["block", "close", "-s", session, child],
-    ["block", "ls", "-s", session, "--json"],
+    ["api", "call", "target.resolve", JSON.stringify({ kinds: ["session"], queries: [child] })],
   ]);
-  const retained = fake([identity, {}, { blocks: [{ block_id: child }] }, identity]);
+  const retained = fake([identity, {}, identity, foundChild, identity]);
   await assert.rejects(() => closeRexChild(host, retained.run), /removal unconfirmed/);
   await assert.rejects(() => closeRexChild({ ...host, block: parent }, retained.run), /distinct child ID/);
-  const replaced = fake([identity, {}, { blocks: [{ block_id: parent }] }, { ...identity, instance_id: "replacement" }]);
+  const replaced = fake([identity, {}, identity, missingChild, { ...identity, instance_id: "replacement" }]);
   await assert.rejects(() => closeRexChild(host, replaced.run), /server identity changed/);
 });
 

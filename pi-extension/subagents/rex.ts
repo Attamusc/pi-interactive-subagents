@@ -165,13 +165,23 @@ export async function sendRexEscape(host: RexHostRef, run: RexRun = runRex): Pro
   await command(host, ["send-key", "-s", host.session, "-b", host.block, "escape"], run);
 }
 
+export async function isRexBlockAbsent(host: RexHostRef, run: RexRun = runRex): Promise<boolean> {
+  checkChild(host);
+  await checkInstance(host, run);
+  // Resolving a block ID as a session searches the entire server, even after a tab moves.
+  const query = JSON.stringify({ kinds: ["session"], queries: [host.block] });
+  const reply = JSON.parse(await command(host, ["api", "call", "target.resolve", query], run));
+  await checkInstance(host, run);
+  const match = Array.isArray(reply.results) && reply.results.length === 1 ? reply.results[0] : undefined;
+  return match?.query === host.block && match.status === "not_found" && match.target == null;
+}
+
 export async function closeRexChild(host: RexHostRef, run: RexRun = runRex): Promise<void> {
   checkChild(host);
   await checkInstance(host, run);
-  await command(host, ["block", "close", "-s", host.session, host.block], run);
-  const reply = JSON.parse(await command(host, ["block", "ls", "-s", host.session, "--json"], run));
-  await checkInstance(host, run);
-  if (!Array.isArray(reply.blocks) || reply.blocks.some((block: { block_id?: string }) => !id(block?.block_id, "block") || block.block_id === host.block)) {
-    throw new Error(`Rex block ${host.block} removal unconfirmed`);
-  }
+  let cause: unknown;
+  try { await command(host, ["block", "close", "-s", host.session, host.block], run); }
+  catch (error) { cause = error; }
+  // A missing-block error is also returned for a moved tab. Do not retry the close.
+  if (!await isRexBlockAbsent(host, run)) throw new Error(`Rex block ${host.block} removal unconfirmed`, { cause });
 }
