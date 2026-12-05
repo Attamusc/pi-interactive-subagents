@@ -29,6 +29,24 @@ function fake(replies: unknown[]) {
   return { commands, run };
 }
 
+test("Rex accepts a newer API and rejects old or malformed server revisions before launch", async () => {
+  const current = fake([{ ...identity, api_revision: 32 }, parentView, { block_ids: [child] }]);
+  assert.equal((await launchRexChild(connection, { ...spec, interactive: true }, current.run)).block, child);
+  for (const api_revision of [30, 31.5, "32", undefined]) {
+    const invalid = fake([{ ...identity, api_revision }]);
+    await assert.rejects(() => launchRexChild(connection, { ...spec, interactive: true }, invalid.run), /Rex API 31 or newer/);
+    assert.deepEqual(invalid.commands, [["whoami", "--json"]]);
+  }
+});
+
+test("a newer Rex API must still prove same-user Unix socket identity", async () => {
+  for (const principal of [{ ...identity.principal, uid: identity.principal.uid + 1 }, { ...identity.principal, transport: "tcp" }]) {
+    const { run, commands } = fake([{ ...identity, api_revision: 32, principal }]);
+    await assert.rejects(() => launchRexChild(connection, { ...spec, interactive: true }, run), /same-user local server/);
+    assert.deepEqual(commands, [["whoami", "--json"]]);
+  }
+});
+
 for (const interactive of [true, false]) {
   test(`Rex launches ${interactive ? "a visible anchored split" : "an unfocused background tab"} directly`, async () => {
     const { run, commands } = fake([identity, parentView, { block_ids: [child] }]);

@@ -63,7 +63,7 @@ printf '  native fixture stderr\n\n' >&2
     const reply = json("whoami", "--json");
     assert.equal(reply.pid, proc.pid);
     assert.equal(reply.endpoint, endpoint);
-    assert.equal(reply.api_revision, 31);
+    assert.ok(Number.isSafeInteger(reply.api_revision) && reply.api_revision >= 31);
     return reply;
   };
   const rows = () => readFileSync(eventsFile, "utf8").split("\n").slice(0, -1).filter(Boolean).map(line => JSON.parse(line));

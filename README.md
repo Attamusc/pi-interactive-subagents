@@ -203,7 +203,7 @@ Escape uses the captured Core owner. Hard termination requests Core terminal kil
 
 ### Rex backend
 
-Start `pi` normally inside a Rex terminal on a same-user local Rex API 31 server (tested with Rex 1.0.1). Rex supplies `REX_BLOCK`; the plugin verifies the block and its session using `REX_SERVER` when available, or native `rex whoami` without autostart. No mux environment variable needs to be set manually. Explicit `PI_SUBAGENT_MUX` overrides still win, and existing mux markers take precedence over an inherited Rex block when running inside an inner multiplexer. Set `PI_SUBAGENT_REX_BIN` to an absolute path only to override the bundled CLI.
+Start `pi` normally inside a Rex terminal on a same-user local server with Rex API 31 or newer (tested with API 31 and 32). Rex supplies `REX_BLOCK`; the plugin verifies the block and its session using `REX_SERVER` when available, or native `rex whoami` without autostart. No mux environment variable needs to be set manually. Explicit `PI_SUBAGENT_MUX` overrides still win, and existing mux markers take precedence over an inherited Rex block when running inside an inner multiplexer. Set `PI_SUBAGENT_REX_BIN` to an absolute path only to override the bundled CLI.
 
 - **Interactive:** start the Pi child in a split beside the parent without taking focus.
 - **Background:** start the Pi child in an unfocused tab in the same Rex session. The tab and pane both use the task name and short run ID. Rex does not have Herdr Core’s child-agent row/peek presentation.
