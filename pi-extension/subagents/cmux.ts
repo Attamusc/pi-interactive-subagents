@@ -4,10 +4,11 @@ import { connect } from "node:net";
 import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync, statSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { isRexBlockId } from "./rex.ts";
 
 const execFileAsync = promisify(execFile);
 
-export type MuxBackend = "herdr-core" | "herdr" | "cmux" | "tmux" | "zellij" | "wezterm";
+export type MuxBackend = "herdr-core" | "herdr" | "cmux" | "tmux" | "zellij" | "wezterm" | "rex";
 
 const commandAvailability = new Map<string, boolean>();
 
@@ -44,7 +45,7 @@ function hasCommand(command: string): boolean {
 
 function muxPreference(): MuxBackend | null {
   const pref = (process.env.PI_SUBAGENT_MUX ?? "").trim().toLowerCase();
-  if (pref === "herdr-core" || pref === "herdr" || pref === "cmux" || pref === "tmux" || pref === "zellij" || pref === "wezterm") return pref;
+  if (pref === "herdr-core" || pref === "herdr" || pref === "cmux" || pref === "tmux" || pref === "zellij" || pref === "wezterm" || pref === "rex") return pref;
   return null;
 }
 
@@ -94,6 +95,8 @@ function isCoreRuntimeAvailable(): boolean {
 
 export function getMuxBackend(): MuxBackend | null {
   const pref = muxPreference();
+  // Explicit Rex selection must not fall through to a different host if its context is invalid.
+  if (pref === "rex") return "rex";
   if (pref === "herdr-core") return isCoreRuntimeAvailable() ? "herdr-core" : null;
   if (pref === "herdr") return isHerdrRuntimeAvailable() ? "herdr" : null;
   if (pref === "cmux") return isCmuxRuntimeAvailable() ? "cmux" : null;
@@ -107,6 +110,8 @@ export function getMuxBackend(): MuxBackend | null {
   if (isTmuxRuntimeAvailable()) return "tmux";
   if (isZellijRuntimeAvailable()) return "zellij";
   if (isWezTermRuntimeAvailable()) return "wezterm";
+  // Honor an inner mux's own marker before using an inherited outer Rex block.
+  if (isRexBlockId(process.env.REX_BLOCK)) return "rex";
   return null;
 }
 
@@ -138,6 +143,7 @@ export function muxSetupHint(): string {
 function requireMuxBackend(): MuxBackend {
   const backend = getMuxBackend();
   if (backend === "herdr-core") throw new Error("Herdr Core operations require a captured CoreHostRef; classic mux dispatch is unsupported");
+  if (backend === "rex") throw new Error("Rex operations require a captured RexHostRef; classic mux dispatch is unsupported");
   if (!backend) {
     throw new Error(`No supported terminal multiplexer found. ${muxSetupHint()}`);
   }

@@ -1,0 +1,136 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { launchRexChild, closeRexChild, observeRexBlock, resolveRexConnection, rexTaskLabel, sendRexEscape, type RexConnection, type RexRun } from "../pi-extension/subagents/rex.ts";
+import { getMuxBackend } from "../pi-extension/subagents/cmux.ts";
+
+const parent = "block:parent";
+const child = "block:child";
+const session = "session:owner";
+const endpoint = "unix:///tmp/rex.sock";
+const identity = { endpoint, instance_id: "instance", api_revision: 31, principal: { kind: "peer", transport: "unix", uid: process.getuid!() } };
+const parentView = { session_id: session, block: { block_id: parent, creator_name: "com.superlogical.terminal" } };
+const connection: RexConnection = { endpoint, instance: "instance", parent, session, executable: "/bin/rex" };
+const spec = { cwd: "/workspace/project", label: "Scout [fixture]", script: "/workspace/launch.sh" };
+
+test("the Rex task name comes first and the run ID still disambiguates it", () => {
+  assert.equal(rexTaskLabel("Audit build timings", "a1b2c3d4"), "Audit build timings [a1b2c3d4]");
+});
+
+function fake(replies: unknown[]) {
+  const commands: string[][] = [];
+  const run: RexRun = async (_exe, args) => {
+    assert.deepEqual(args.slice(0, 5), ["--autostart=false", "--server", endpoint, "--timeout", "3s"]);
+    commands.push(args.slice(5));
+    assert.ok(replies.length, "unexpected Rex command");
+    const reply = replies.shift();
+    if (reply instanceof Error) throw reply;
+    return JSON.stringify(reply);
+  };
+  return { commands, run };
+}
+
+for (const interactive of [true, false]) {
+  test(`Rex launches ${interactive ? "a visible anchored split" : "an unfocused background tab"} directly`, async () => {
+    const { run, commands } = fake([identity, parentView, { block_ids: [child] }]);
+    const host = await launchRexChild(connection, { ...spec, interactive }, run);
+    assert.equal(host.block, child);
+    assert.equal(commands.length, 3);
+    if (interactive) {
+      assert.deepEqual(commands[2], [
+        "split", "-b", parent, "--split=right", "-s", session, "--focus=false", "--keep-open", "--shell=none", "-c", spec.cwd,
+        "--label", spec.label, "--json", "--", "/bin/bash", spec.script,
+      ]);
+    } else {
+      assert.deepEqual(commands[2].slice(0, -1), ["api", "call", "-s", session, "session.new_window"]);
+      assert.deepEqual(JSON.parse(commands[2].at(-1)!), {
+        focus: false,
+        window_label: spec.label,
+        layout: { block: {
+          flavor: "com.superlogical.terminal.shell", label: spec.label,
+          options: { shell: "none", cwd: spec.cwd, command: ["/bin/bash", spec.script], exit: { on_completion: false } },
+        } },
+      });
+    }
+  });
+}
+
+test("a changed Rex server fails before a pane can be closed", async () => {
+  const { run, commands } = fake([{ ...identity, instance_id: "replacement" }]);
+  await assert.rejects(() => closeRexChild({ ...connection, block: child }, run), /server identity changed/);
+  assert.deepEqual(commands, [["whoami", "--json"]]);
+});
+
+test("an ambiguous launch is neither replayed nor cleaned up by guessing a block", async () => {
+  const { run, commands } = fake([identity, parentView, { block_ids: [parent, child] }]);
+  await assert.rejects(() => launchRexChild(connection, { ...spec, interactive: true }, run), /launch unconfirmed/);
+  assert.equal(commands.length, 3);
+});
+
+test("a moved Rex parent cannot launch a background tab in a stale session", async () => {
+  const { run, commands } = fake([identity, { ...parentView, session_id: "session:moved" }]);
+  await assert.rejects(() => launchRexChild(connection, { ...spec, interactive: false }, run), /parent moved/);
+  assert.equal(commands.length, 2);
+});
+
+test("Escape targets only the captured child; close requires separate removal evidence", async () => {
+  const { run, commands } = fake([identity, {}, identity, {}, { blocks: [{ block_id: parent }] }, identity]);
+  const host = { ...connection, block: child };
+  await sendRexEscape(host, run);
+  await closeRexChild(host, run);
+  assert.deepEqual(commands.filter(cmd => cmd[0] !== "whoami"), [
+    ["send-key", "-s", session, "-b", child, "escape"],
+    ["block", "close", "-s", session, child],
+    ["block", "ls", "-s", session, "--json"],
+  ]);
+  const retained = fake([identity, {}, { blocks: [{ block_id: child }] }, identity]);
+  await assert.rejects(() => closeRexChild(host, retained.run), /removal unconfirmed/);
+  await assert.rejects(() => closeRexChild({ ...host, block: parent }, retained.run), /distinct child ID/);
+  const replaced = fake([identity, {}, { blocks: [{ block_id: parent }] }, { ...identity, instance_id: "replacement" }]);
+  await assert.rejects(() => closeRexChild(host, replaced.run), /server identity changed/);
+});
+
+test("Rex treats Pi status as advisory only on the matching original terminal wrapper", async () => {
+  const host = { ...connection, block: child };
+  const processInfo = { child: { pid: 12, user_id: process.getuid!() } };
+  const blocked = { records: [{ state: "blocked", app: "pi", kind: "permission", owner: { pid: 12 } }] };
+  assert.deepEqual(await observeRexBlock(host, 12, fake([identity, processInfo, blocked, identity]).run), { wrapperPid: 12, blocked: "permission" });
+  assert.equal(await observeRexBlock(host, 99, fake([identity, processInfo, blocked, identity]).run), undefined);
+  assert.equal(await observeRexBlock(host, 12, fake([identity, processInfo, { records: [{ state: "blocked", app: "pi", owner: { pid: 432 } }] }, identity]).run), undefined);
+  await assert.rejects(() => observeRexBlock(host, 12, fake([identity, processInfo, blocked, { ...identity, instance_id: "replacement" }]).run), /server identity changed/);
+});
+
+test("Rex default discovery rejects a different block without touching it", async () => {
+  const commands: string[][] = [];
+  const run: RexRun = async (_exe, args) => {
+    commands.push(args);
+    return JSON.stringify({ ...identity, session_id: session, block_id: child });
+  };
+  await assert.rejects(() => resolveRexConnection({ REX_BLOCK: parent }, run), /could not resolve the inherited block/);
+  assert.deepEqual(commands, [["--autostart=false", "--timeout", "3s", "whoami", "--json"]]);
+});
+
+test("Rex detects a native block without configuration and preserves existing mux precedence", () => {
+  const keys = ["PI_SUBAGENT_MUX", "REX_SERVER", "REX_BLOCK", "HC_TERMINAL_SOCKET", "HC_TERMINAL_ID", "HERDR_SOCKET_PATH", "CMUX_SOCKET_PATH", "TMUX", "ZELLIJ", "ZELLIJ_SESSION_NAME", "WEZTERM_UNIX_SOCKET"];
+  const previous = keys.map(key => process.env[key]);
+  try {
+    for (const key of keys) delete process.env[key];
+    process.env.REX_SERVER = endpoint;
+    assert.equal(getMuxBackend(), null, "an endpoint alone is not a terminal identity");
+    delete process.env.REX_SERVER;
+    process.env.REX_BLOCK = "not-a-block";
+    assert.equal(getMuxBackend(), null);
+    process.env.REX_BLOCK = parent;
+    assert.equal(getMuxBackend(), "rex");
+    process.env.HC_TERMINAL_SOCKET = "/tmp/core.sock";
+    process.env.HC_TERMINAL_ID = "t1";
+    assert.equal(getMuxBackend(), "herdr-core");
+    process.env.PI_SUBAGENT_MUX = " Rex ";
+    delete process.env.REX_BLOCK;
+    assert.equal(getMuxBackend(), "rex", "explicit Rex selection cannot silently fall back");
+  } finally {
+    for (const [i, key] of keys.entries()) {
+      if (previous[i] === undefined) delete process.env[key];
+      else process.env[key] = previous[i];
+    }
+  }
+});

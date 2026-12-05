@@ -1,0 +1,204 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { observeRexBlock, resolveRexConnection } from "../../pi-extension/subagents/rex.ts";
+
+// Own the server as well as the test panes: the user's server is never a CLI target.
+test("Rex: Pi placements and lifecycle, blocked status, and a one-shot Claude fixture", { skip: process.env.PI_TEST_REX_LIVE !== "1", timeout: 50000 }, async () => {
+  const pi = process.env.PI_TEST_PI_BIN, rex = process.env.PI_SUBAGENT_REX_BIN;
+  assert.ok(pi && rex && isAbsolute(pi) && isAbsolute(rex), "Set absolute PI_TEST_PI_BIN and PI_SUBAGENT_REX_BIN");
+  const root = realpathSync(mkdtempSync("/tmp/pi-rex-live-"));
+  const agent = join(root, "agent"), home = join(root, "home"), work = join(root, "work"), bin = join(root, "bin");
+  for (const dir of [agent, home, work, bin, join(agent, "agents")]) mkdirSync(dir);
+  symlinkSync(realpathSync(pi), join(bin, "pi"));
+  symlinkSync(realpathSync(rex), join(bin, "rex"));
+  const eventsFile = join(agent, "events.jsonl");
+  writeFileSync(eventsFile, "");
+  for (const [name, autoExit] of [["rex-smoke-leaf", true], ["rex-smoke-retained", false]] as const) {
+    writeFileSync(join(agent, "agents", `${name}.md`), `---\nname: ${name}\ndescription: Offline Rex test\nmodel: rex-smoke/probe\nauto-exit: ${autoExit}\nspawning: false\nsession-mode: standalone\n---\nReturn the test marker.\n`);
+  }
+  writeFileSync(join(agent, "agents", "rex-smoke-claude.md"), `---
+name: rex-smoke-claude
+description: Offline native reviewer fixture
+runner: claude
+runner-version: 2.1.325
+workspace-trust: existing
+model: sonnet
+auto-exit: true
+interactive: false
+native-tools: [Read, Glob, Grep]
+permission-mode: dontAsk
+native-allow: [Read, Glob, Grep]
+native-deny: [Edit, Write, Bash, Agent]
+---
+Return fixture findings.
+`);
+  writeFileSync(join(home, ".claude.json"), JSON.stringify({ projects: { [work]: { hasTrustDialogAccepted: true } } }));
+  writeFileSync(join(bin, "claude"), `#!/bin/bash
+if [[ "$1" = --version ]]; then printf '2.1.325 (Claude Code)\n'; exit; fi
+[[ "$*" = *'--tools Read,Glob,Grep --permission-mode dontAsk --permission-prompts none'* ]] || exit 91
+[[ "$*" = *'--mcp-config {"mcpServers":{}}'* ]] || exit 92
+[[ "\${@: -1}" = 'Literal $(fixture) prompt.' ]] || exit 93
+printf '  native fixture finding\n\n'
+printf '  native fixture stderr\n\n' >&2
+`, { mode: 0o700 });
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({
+    packages: [], defaultProjectTrust: "never", defaultProvider: "rex-smoke", defaultModel: "probe",
+    extensions: ["../../pi-extension/subagents/index.ts", "./deterministic-rex-provider.ts"].map(path => fileURLToPath(new URL(path, import.meta.url))).concat("-builtin:mcp", "-builtin:codemode"),
+  }));
+  const config = join(root, "init.lua");
+  writeFileSync(config, "-- isolated test\n");
+  const endpoint = `unix://${join(root, "rex.sock")}`;
+  const env = { HOME: home, PATH: `${bin}:${dirname(realpathSync(process.execPath))}:/usr/bin:/bin`, TERM: "xterm-256color", PI_OFFLINE: "1", PI_CODING_AGENT_DIR: agent };
+  const cli = (...args: string[]) => execFileSync(rex, ["--autostart=false", "--server", endpoint, "--timeout", "3s", ...args], { env, cwd: work, encoding: "utf8", timeout: 5000, stdio: "pipe" });
+  const json = (...args: string[]) => JSON.parse(cli(...args));
+  const proc = spawn(rex, ["server", "run", "--listen", endpoint, "--state-dir", join(root, "state"), "--config", config, "--no-fs"], { env, cwd: work, stdio: "ignore" });
+  const exit = once(proc, "exit");
+  const owner = () => {
+    const reply = json("whoami", "--json");
+    assert.equal(reply.pid, proc.pid);
+    assert.equal(reply.endpoint, endpoint);
+    assert.equal(reply.api_revision, 31);
+    return reply;
+  };
+  const rows = () => readFileSync(eventsFile, "utf8").split("\n").slice(0, -1).filter(Boolean).map(line => JSON.parse(line));
+  function waitFor<T>(read: () => T | undefined): Promise<T> {
+    return new Promise((resolve, reject) => {
+      const finish = (error?: unknown, result?: T) => {
+        stop.close(); clearTimeout(timeout);
+        if (error) reject(error); else resolve(result!);
+      };
+      const check = () => {
+        try { const result = read(); if (result !== undefined) finish(undefined, result); }
+        catch (error) { finish(error); }
+      };
+      const stop = watch(eventsFile, check);
+      const timeout = setTimeout(() => finish(new Error("Offline agent fixture did not produce the expected evidence")), 12000);
+      check();
+    });
+  }
+  let anchor: string | undefined, session: string | undefined;
+  try {
+    await delay(700);
+    assert.equal(owner().session_count, 0);
+    const created = json("new", "rex-backend-smoke", "--window", "Parent fixture", "-c", work, "--shell=none", "--env", `REX_SERVER=${endpoint}`, "--json", "--", pi, "--no-mcp", "--no-context-files", "--tools", "subagent,subagent_interrupt,subagent_terminate,subagent_resume", "--thinking", "off", "Run the offline fixture.");
+    session = created.session_id;
+    anchor = created.initial_windows[0].block_ids[0];
+    const children = await waitFor(() => {
+      const children = rows().filter(e => e.event === "start" && e.owner !== "root");
+      return children.length === 2 ? children : undefined;
+    });
+    const rootStart = rows().find(e => e.event === "start" && e.owner === "root");
+    assert.equal(rootStart.block, anchor);
+    assert.equal(rootStart.muxOverridePresent, false, "the parent must discover Rex without a mux override");
+    const { windows, active_window_id } = json("session", "inspect", session!, "--json");
+    const inspectBlock = (block: string) => json("block", "inspect", "-s", session!, block, "--json").block;
+    const windowOf = (block: string) => inspectBlock(block).window_id;
+    const parentWindow = windowOf(anchor!);
+    const parentTab = windows.find(w => w.window_id === parentWindow);
+    assert.equal(active_window_id, parentWindow);
+    assert.equal(parentTab.focused_block_id, anchor);
+    assert.equal(parentTab.label, "Parent fixture");
+    assert.equal(windowOf(children.find(e => e.owner === "Visible").block), parentWindow);
+    const background = inspectBlock(children.find(e => e.owner === "Background").block);
+    assert.notEqual(background.window_id, parentWindow);
+    assert.match(background.label, /^Background \[[a-f0-9]{8}\]$/);
+    assert.equal(windows.find(w => w.window_id === background.window_id).label, background.label);
+    writeFileSync(join(agent, "release"), "release\n");
+    const results = await waitFor(() => rows().find(e => e.event === "settled" && e.results.length >= 2)?.results);
+    assert.equal(results.length, 2);
+    for (const child of children) {
+      const result = results.find(e => e.name === child.owner);
+      assert.equal(result?.sessionFile, child.session);
+      assert.equal(result?.exitCode, 0);
+      assert.match(String(result.rendered), new RegExp(`REX_RESULT_${child.owner}`));
+      assert.throws(() => process.kill(child.pid, 0), { code: "ESRCH" });
+    }
+    const blocks = () => json("block", "ls", "-s", session!, "--json").blocks.map(b => b.block_id);
+    assert.deepEqual(blocks(), [anchor]);
+
+    const send = (target: string, text: string) => {
+      cli("send", "-s", session!, "-b", target, text);
+      cli("send-key", "-s", session!, "-b", target, "enter");
+    };
+    const childFact = (event: string, pid?: number) => waitFor(() => rows().find(e => e.owner === "Retained" && e.event === event && (pid === undefined || e.pid === pid)));
+    const termination = (count: number) => waitFor(() => rows().find(e => e.owner === "root" && e.event === "settled"
+      && e.results.filter(r => r.name === "Retained" && r.error === "terminated").length === count));
+    send(anchor!, "fixture spawn retained");
+    const original = await childFact("start");
+    await childFact("settled", original.pid);
+    assert.equal(windowOf(original.block), parentWindow);
+    const originalWrapper = json("block", "call", "-s", session!, "-b", original.block, "process").child.pid;
+    cli("focus", "-s", session!, original.block);
+    assert.equal(json("session", "inspect", session!, "--json").windows.find(w => w.window_id === parentWindow).focused_block_id, original.block);
+    send(original.block, "fixture user takeover");
+    await childFact("takeover", original.pid);
+    cli("focus", "-s", session!, anchor!);
+    send(anchor!, "fixture interrupt retained");
+    await childFact("interrupted", original.pid);
+    assert.ok(blocks().includes(original.block));
+    assert.doesNotThrow(() => process.kill(original.pid, 0));
+    assert.equal(rows().flatMap(e => e.results ?? []).filter(r => r.name === "Retained").length, 0);
+
+    send(anchor!, "fixture terminate retained");
+    await termination(1);
+    assert.throws(() => process.kill(original.pid, 0), { code: "ESRCH" });
+    assert.throws(() => process.kill(originalWrapper, 0), { code: "ESRCH" });
+    assert.deepEqual(blocks(), [anchor]);
+    send(anchor!, "fixture resume retained");
+    const resumed = await waitFor(() => rows().find(e => e.event === "start" && e.owner === "Retained" && e.pid !== original.pid));
+    assert.equal(resumed.session, original.session);
+    assert.notEqual(resumed.block, original.block);
+    assert.equal(windowOf(resumed.block), parentWindow);
+    await childFact("settled", resumed.pid);
+    send(resumed.block, "fixture question");
+    await childFact("question", resumed.pid);
+    const connection = await resolveRexConnection({ REX_BLOCK: anchor, REX_SERVER: endpoint, PI_SUBAGENT_REX_BIN: rex });
+    const wrapper = json("block", "call", "-s", session!, "-b", resumed.block, "process").child;
+    const observe = await observeRexBlock({ ...connection, block: resumed.block }, wrapper.pid);
+    if (!observe?.blocked) for (const method of ["process", "program_status"]) {
+      console.error(method, JSON.stringify(json("block", "call", "-s", session!, "-b", resumed.block, method)));
+    }
+    assert.deepEqual(observe, { wrapperPid: wrapper.pid, blocked: "question" });
+    await delay(7500); // One sampling window plus time for the CLI and parent repaint.
+    const parentView = cli("capture", "-s", session!, "-b", anchor!, "--trim");
+    assert.match(parentView, /blocked · question/);
+    assert.doesNotMatch(parentView, /Offline fixture question/);
+    send(anchor!, "fixture terminate retained");
+    await termination(2);
+    assert.throws(() => process.kill(resumed.pid, 0), { code: "ESRCH" });
+    assert.deepEqual(blocks(), [anchor]);
+    send(anchor!, "fixture run native reviewer");
+    const review = await waitFor(() => rows().find(e => e.owner === "root" && e.event === "settled"
+      && e.results.some(r => r.name === "Native reviewer"))?.results.find(r => r.name === "Native reviewer"));
+    assert.equal(review.runner, "claude");
+    assert.equal(review.exitCode, 0, review.nativeDiagnostics);
+    assert.equal(review.capabilities.resume, "unsupported");
+    assert.equal(review.capabilities.termination, "herdr-pane-close");
+    assert.equal(readFileSync(review.outputFile, "utf8"), "  native fixture finding\n\n");
+    assert.equal(review.nativeDiagnostics, "Native stderr:   native fixture stderr\n\n");
+    assert.equal(review.hostEvidence.nativeEntry.state, "absent");
+    assert.deepEqual(blocks(), [anchor]);
+  } catch (error) {
+    console.error(rows().filter(e => e.event === "start" || e.event === "tool" && e.details?.runner === "claude"));
+    const blocks = new Set([anchor, ...rows().map(e => e.block)].filter(Boolean));
+    for (const block of blocks) {
+      try { console.error(cli("capture", "-s", session!, "-b", block, "--trim").slice(-1800)); } catch {}
+    }
+    throw error;
+  } finally {
+    try {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try { owner(); cli("server", "stop"); }
+        catch { proc.kill("SIGTERM"); }
+      }
+      const [code] = await Promise.race([exit, delay(5500, ["timeout"], { ref: false })]);
+      assert.equal(code, 0, "disposable server must exit cleanly");
+    } finally { rmSync(root, { recursive: true }); }
+  }
+});

@@ -1,12 +1,12 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname as dirnameOfCompletion, join } from "node:path";
 import { tmpdir } from "node:os";
 import { projectAgentRunStatus, reduceAgentRunEvidence } from "pi-agent-execution";
 import { buildVisibleCompletionPaths, buildVisibleWrapperCommand, createChildCompletionRecorder } from "../pi-extension/subagents/completion.ts";
-import { confirmOwnedProcessGone, createVisibleCompletionState, observeVisibleCompletion, recordVisibleControl, waitForVisibleCompletion } from "../pi-extension/subagents/completion-watch.ts";
+import { confirmOwnedProcessGone, confirmRexProcessesGone, createVisibleCompletionState, observeVisibleCompletion, recordVisibleControl, waitForVisibleCompletion } from "../pi-extension/subagents/completion-watch.ts";
 
 const tempDirs = new Set<string>();
 function fixture(runId = "run") {
@@ -25,6 +25,43 @@ afterEach(() => {
 function writeWrapper(paths: ReturnType<typeof buildVisibleCompletionPaths>, runId: string, status = 0) {
   execFileSync("/bin/sh", ["-c", buildVisibleWrapperCommand({ piCommand: `/bin/sh -c 'exit ${status}'`, runId, wrapperExitFile: paths.wrapperExit })]);
 }
+
+describe("Rex original-process evidence", () => {
+  const block = "block:owned";
+  const missing = () => { throw Object.assign(new Error("No such process"), { code: "ESRCH" }); };
+
+  it("does not infer exit from a closed pane, a mismatched record, or an alive wrapper", () => {
+    const f = fixture();
+    const wrapperStartFile = join(dirnameOfCompletion(f.paths.wrapperExit), "startup.json");
+    f.recorder.record({ kind: "agent-ended" });
+    const params = { state: f.state, childSnapshotFile: f.paths.childSnapshot, wrapperExitFile: f.paths.wrapperExit };
+    observeVisibleCompletion(params);
+    const proof = { block, wrapperStartFile };
+    assert.equal(confirmRexProcessesGone(params, proof, missing), false);
+    const startup = { version: 1, runId: "run", wrapperPid: process.pid + 1, address: "block:replacement", observedAt: new Date().toISOString() };
+    writeFileSync(wrapperStartFile, JSON.stringify(startup));
+    assert.equal(confirmRexProcessesGone(params, proof, missing), false);
+    writeFileSync(wrapperStartFile, JSON.stringify({ ...startup, address: block }));
+    assert.equal(confirmRexProcessesGone(params, proof, pid => { if (pid === process.pid) missing(); }), false);
+    assert.equal(f.state.core.process.status, "running");
+    assert.equal(confirmRexProcessesGone(params, proof, missing), true);
+    assert.equal(f.state.core.process.status, "exited");
+  });
+
+  it("fails a Rex wrapper replay before it can replace the original PID or start Pi again", () => {
+    const f = fixture();
+    const wrapperStartFile = join(f.dir, "wrapper-start.json");
+    const entered = join(f.dir, "entered");
+    const command = buildVisibleWrapperCommand({ runId: "run", wrapperExitFile: f.paths.wrapperExit, wrapperStartFile, wrapperAddress: "rex", nodeExecutable: process.execPath, piCommand: `printf started >> "${entered}"` });
+    const argv = ["-c", command];
+    const opts = { env: { ...process.env, REX_BLOCK: block }, stdio: "pipe" as const };
+    execFileSync("/bin/bash", argv, opts);
+    const original = readFileSync(wrapperStartFile, "utf8");
+    assert.throws(() => execFileSync("/bin/bash", argv, opts), { status: 125 });
+    assert.equal(readFileSync(wrapperStartFile, "utf8"), original);
+    assert.equal(readFileSync(entered, "utf8"), "started");
+  });
+});
 
 describe("visible parent completion observer", () => {
   it("keeps completion intent nonterminal and presents finishing", () => {
