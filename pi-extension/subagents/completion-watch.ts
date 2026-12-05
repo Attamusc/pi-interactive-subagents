@@ -101,11 +101,38 @@ export function confirmOwnedProcessGone(state: VisibleCompletionState, probe: (p
   }
 }
 
+export type RexProcessProof = { block: string; wrapperStartFile: string };
+
+export function confirmRexProcessesGone(params: {
+  state: VisibleCompletionState; childSnapshotFile: string; wrapperExitFile: string;
+}, proof: RexProcessProof, probe: (pid: number, signal: 0) => void = process.kill): boolean {
+  const { state } = params;
+  const start = readWrapperStartRecord(proof.wrapperStartFile, state.core.runId, proof.block);
+  if (!start.ok) {
+    diagnostic(state, "Rex wrapper start", start);
+    return false;
+  }
+  const childPid = state.childPid;
+  if (childPid === undefined || childPid === start.value.wrapperPid) return false;
+  for (const pid of [start.value.wrapperPid, childPid]) {
+    try { probe(pid, 0); return false; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false; }
+  }
+  // Re-read the handshake after the probes; a normal wrapper exit wins if written during observation.
+  observeVisibleCompletion(params);
+  if (state.childPid !== childPid) return false;
+  if (state.core.process.status !== "exited") {
+    recordVisibleControl(state, { kind: "process-exited", exit: { kind: "process-not-found" } });
+  }
+  return true;
+}
+
 export async function waitForVisibleCompletion(params: {
   state: VisibleCompletionState; childSnapshotFile: string; wrapperExitFile: string; sessionFile: string;
-  transcriptStartLine: number; sessionRef?: string; signal: AbortSignal; interval?: number; onTick?: () => void;
+  transcriptStartLine: number; sessionRef?: string; signal: AbortSignal; interval?: number; onTick?: () => void | Promise<void>;
   processProbe?: (pid: number, signal: 0) => void;
   coreHost?: CoreHostRef;
+  rexProcess?: RexProcessProof;
 }) {
   for (;;) {
     if (params.signal.aborted) throw new Error(`Aborted while waiting for subagent to finish: ${String(params.signal.reason ?? "no abort reason provided")}`);
@@ -147,7 +174,10 @@ export async function waitForVisibleCompletion(params: {
           status = projectAgentRunStatus(params.state.core);
         }
       }
-    } else if (!params.coreHost && params.state.core.control.status === "terminate-requested") {
+    } else if (params.rexProcess && !status.terminal) {
+      confirmRexProcessesGone(params, params.rexProcess, params.processProbe);
+      status = projectAgentRunStatus(params.state.core);
+    } else if (!params.coreHost && !params.rexProcess && params.state.core.control.status === "terminate-requested") {
       confirmOwnedProcessGone(params.state, params.processProbe);
       status = projectAgentRunStatus(params.state.core);
     }
@@ -175,7 +205,7 @@ export async function waitForVisibleCompletion(params: {
         payload: params.state.payload,
       };
     }
-    try { params.onTick?.(); }
+    try { await params.onTick?.(); }
     catch (error) { diagnostic(params.state, "observer callback", { reason: "invalid", error: error instanceof Error ? error.message : String(error) }); }
     if (params.signal.aborted) throw new Error(`Aborted while waiting for subagent to finish: ${String(params.signal.reason ?? "no abort reason provided")}`);
     await new Promise<void>((resolve, reject) => {

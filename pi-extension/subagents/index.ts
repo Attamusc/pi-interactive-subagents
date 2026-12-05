@@ -20,6 +20,7 @@ import {
   visibleHerdrCapabilities,
   visibleHerdrCoreCapabilities,
   type AgentRunCompletion,
+  type AgentRunCapabilities,
   type AgentLaunchIntent,
   type NormalizedAgentDefinition,
 } from "pi-agent-execution";
@@ -59,6 +60,7 @@ import { nativeSessionRecords, NATIVE_SESSION_ENTRY, type NativeSessionEntry } f
 import { prepareNativeJob, buildNativeCaptureCommand, readNativeCapture, readNativePartialCapture, probeNativeEntry, type NativeEntryProof, type NativeCapturePaths } from "./native-job.ts";
 const copilotJobCapabilities = sharedCopilotJobCapabilities;
 import { getCoreTerminal, CoreRpcError, killCoreTerminal, removeCoreTerminal, sendCoreEscape, readCoreScreen, reconcileCoreRun, CoreLaunchUnconfirmed, type CoreHostRef } from "./herdr-core.ts";
+import { closeRexChild, isRexBlockAbsent, launchRexChild, observeRexBlock, requireRexNode, resolveRexConnection, rexTaskLabel, RexLaunchUnconfirmed, sendRexEscape, type RexBlockObservation, type RexConnection, type RexHostRef } from "./rex.ts";
 
 import {
   getNewEntries,
@@ -85,12 +87,15 @@ import {
   type SubagentActivityState,
 } from "./activity.ts";
 import { buildVisibleCompletionPaths, buildVisibleWrapperCommand, readWrapperStartRecord, writeCoreRecoveryDescriptor } from "./completion.ts";
+import { observeRexNativeExit } from "./rex-native.ts";
 import {
   confirmOwnedProcessGone,
+  confirmRexProcessesGone,
   createVisibleCompletionState,
   observeVisibleCompletion,
   recordVisibleControl,
   waitForVisibleCompletion,
+  type RexProcessProof,
   type VisibleCompletionState,
 } from "./completion-watch.ts";
 import { getDirectChildCount, notifyDirectChildCount, setDirectChildCountProvider } from "./ownership.ts";
@@ -575,6 +580,8 @@ function formatWidgetRightLabel(snapshot: StatusSnapshot): string {
   return ` stalled${detail}${duration} `;
 }
 
+const rexNativeCapabilities = { ...claudeJobCapabilities, termination: "herdr-pane-close", resume: "unsupported" } as const satisfies AgentRunCapabilities;
+
 type PresentableResult = Pick<
   SubagentResult,
   | "exitCode"
@@ -669,7 +676,8 @@ function projectResultDetails(
     ...(result.failureContext ?? {}),
     ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
     ...(result.runner ? {
-      runner: result.runner, capabilities: result.runner === 'claude' ? claudeJobCapabilities : copilotJobCapabilities, nativeReference: result.nativeReference,
+      runner: result.runner, capabilities: result.hostEvidence && 'block' in result.hostEvidence ? rexNativeCapabilities
+        : result.runner === 'claude' ? claudeJobCapabilities : copilotJobCapabilities, nativeReference: result.nativeReference,
       hostEvidence: result.hostEvidence, projection: result.projection, completion: result.completion,
       outputFile: result.outputFile, outputCapture: result.outputCapture, nativeDiagnostics: result.nativeDiagnostics,
     } : {}),
@@ -683,7 +691,8 @@ interface SubagentResult {
   runner?: "copilot" | "claude";
   nativeDiagnostics?: string;
   nativeReference?: ReturnType<typeof prepareNativeJob>["nativeReference"];
-  hostEvidence?: CoreHostRef & { terminal?: Awaited<ReturnType<typeof getCoreTerminal>>; nativeEntry?: NativeEntryProof };
+  hostEvidence?: (CoreHostRef & { terminal?: Awaited<ReturnType<typeof getCoreTerminal>>; nativeEntry?: NativeEntryProof })
+    | (RexHostRef & { nativeEntry?: NativeEntryProof });
   outputCapture?: ReturnType<typeof readNativeCapture>["capture"];
   projection?: ReturnType<typeof projectAgentRunStatus>;
   completion?: AgentRunCompletion;
@@ -722,6 +731,11 @@ interface RunningSubagent {
   agent?: string;
   surface: string;
   coreHost?: CoreHostRef;
+  rexHost?: RexHostRef;
+  rexProcess?: RexProcessProof;
+  rexObserved?: { at: number; state: RexBlockObservation | undefined };
+  rexClose?: Promise<void>;
+  rexCleanupError?: string;
   nativeJob?: ReturnType<typeof prepareNativeJob>;
   nativeState?: AgentRunState;
   nativeSequence?: number;
@@ -732,6 +746,8 @@ interface RunningSubagent {
   nativeKillAmbiguous?: boolean;
   nativeStopDeadline?: number;
   nativeStopTimeoutMs?: number;
+  rexNativeExitFile?: string;
+  rexNativeRemoved?: boolean;
   nativeObserverDetached?: boolean;
   nativeEntryProof?: NativeEntryProof;
   nativeProcessProbe?: (pid: number, signal: 0) => void;
@@ -787,6 +803,7 @@ interface RunningSubagent {
 
 /** All currently running subagents, keyed by id. */
 const runningSubagents = new Map<string, RunningSubagent>();
+const unconfirmedRexLaunches = new Map<string, string>();
 let pendingOwnedLaunches = 0;
 
 function notifyOwnershipChanged(): void {
@@ -841,6 +858,26 @@ function releaseRunningSubagent(id: string): boolean {
   }
   notifyOwnershipChanged();
   return true;
+}
+
+async function launchOwnedRexRun(
+  connection: RexConnection,
+  spec: { runId: string; name: string; interactive: boolean; cwd: string; script: string; command: string },
+): Promise<RexHostRef> {
+  const { script, runId } = spec;
+  mkdirSync(dirname(script), { recursive: true, mode: 0o700 });
+  const environment = ["export PI_SUBAGENT_MUX=rex", `export REX_SERVER=${shellEscape(connection.endpoint)}`];
+  if (isAbsolute(connection.executable)) environment.push(`export PI_SUBAGENT_REX_BIN=${shellEscape(connection.executable)}`);
+  if (process.env.PATH) environment.push(`export PATH=${shellEscape(process.env.PATH)}`);
+  writeFileSync(script, [...environment, spec.command, ""].join("\n"), { mode: 0o600, flag: "wx" });
+  try { return await launchRexChild(connection, { ...spec, label: rexTaskLabel(spec.name, runId) }); }
+  catch (error) {
+    if (error instanceof RexLaunchUnconfirmed) {
+      unconfirmedRexLaunches.set(runId, `${error.message}; script: ${script}`);
+      notifyOwnershipChanged();
+    }
+    throw error;
+  }
 }
 
 async function launchOwnedCoreRun(
@@ -919,6 +956,24 @@ function recordCoreCleanupFailure(running: RunningSubagent, error: unknown): str
 }
 
 async function closeOwnedSubagent(running: RunningSubagent, classic: (surface: string) => Promise<void> = closeSurface): Promise<void> {
+  if (running.rexHost && running.nativeJob) {
+    const deadline = nativeStopDeadline(running);
+    if (running.nativeState!.process.status !== "exited") {
+      await withinNativeStopBudget(requestNativeStop(running, "terminate"), deadline);
+      await withinNativeStopBudget(ensureNativeObservation(running), deadline);
+      await assertRexProcessExited(running);
+    }
+    await withinNativeStopBudget(removeRexNativeBlock(running), deadline);
+    return;
+  }
+  if (running.rexHost) {
+    // A close failure can occur after submission; retain the outcome instead of replaying it.
+    running.rexClose ??= closeRexChild(running.rexHost).then(() => { running.rexCleanupError = undefined; }, error => {
+      running.rexCleanupError = error instanceof Error ? error.message : String(error);
+      throw error;
+    });
+    return running.rexClose;
+  }
   if (!running.coreHost && !running.coreLaunchPending) return classic(running.surface);
   if (!running.coreCleanupPromise) {
     const nativeDeadline = running.nativeJob ? nativeStopDeadline(running) : undefined;
@@ -962,6 +1017,25 @@ async function closeOwnedSubagent(running: RunningSubagent, classic: (surface: s
   return running.coreCleanupPromise;
 }
 
+async function assertRexProcessExited(running: RunningSubagent): Promise<void> {
+  if (running.nativeJob) {
+    if (running.nativeState!.process.status !== "exited") throw new Error("Original Rex wrapper and native entry exit remain unconfirmed; raw capture retained");
+    return;
+  }
+  const state = running.completionState!;
+  const evidence = { state, childSnapshotFile: running.childSnapshotFile!, wrapperExitFile: running.wrapperExitFile! };
+  for (const grace of [0, 50, 150, 300]) {
+    if (grace) await new Promise(resolve => setTimeout(resolve, grace));
+    observeVisibleCompletion(evidence);
+    if (state.core.process.status === "exited" || (running.rexProcess && confirmRexProcessesGone(evidence, running.rexProcess))) {
+      running.rexCleanupError = undefined;
+      return;
+    }
+  }
+  running.rexCleanupError = `Rex block ${running.surface} closed; original wrapper or Pi exit remains unconfirmed`;
+  throw new Error(running.rexCleanupError);
+}
+
 async function shutdownOwnedSubagents(
   reason: string,
   close: (surface: string) => Promise<void> = closeSurface,
@@ -970,13 +1044,14 @@ async function shutdownOwnedSubagents(
   for (const running of owned) {
     if (running.nativeJob) { running.nativeObserverDetached = true; nativeStopDeadline(running); }
     running.abortController?.abort(`session_shutdown:${reason}`);
-    if (!running.coreHost && !running.coreLaunchPending) releaseRunningSubagent(running.id);
+    if (!running.coreHost && !running.coreLaunchPending && !running.rexHost) releaseRunningSubagent(running.id);
   }
-  const failures: string[] = [];
+  const failures: string[] = [...unconfirmedRexLaunches.values()];
   await Promise.all(owned.map(async (running) => {
     try {
       await closeOwnedSubagent(running, close);
-      if (running.coreHost || running.coreLaunchPending) releaseRunningSubagent(running.id);
+      if (running.rexHost) await assertRexProcessExited(running);
+      if (running.coreHost || running.coreLaunchPending || running.rexHost) releaseRunningSubagent(running.id);
     } catch (error) {
       failures.push(recordCoreCleanupFailure(running, error));
     }
@@ -1089,8 +1164,10 @@ function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): st
     const agentTag = agent.agent ? ` (${agent.agent})` : "";
     const left = ` ${elapsed}  ${agent.name}${agentTag} `;
     const snapshot = classifyStatus(agent.statusState, Date.now());
+    const rexBlocked = agent.rexObserved && Date.now() - agent.rexObserved.at < 10000
+      && snapshot.kind !== "finishing" && !agent.terminationRequestState ? agent.rexObserved.state?.blocked : undefined;
     const right = statusConfig.enabled
-      ? formatWidgetRightLabel(snapshot)
+      ? rexBlocked ? ` blocked${rexBlocked === "unknown" ? "" : ` · ${rexBlocked}`} ` : formatWidgetRightLabel(snapshot)
       : agent.nativeJob?.nativeReference.runner === "claude" ? " running… " : " starting… ";
 
     lines.push(borderLine(left, right, width));
@@ -1351,6 +1428,12 @@ function handleSubagentInterrupt(
     };
   }
 
+  if (running.rexHost && sendEscapeKey === sendEscape) {
+    return sendRexEscape(running.rexHost).then(
+      () => handleSubagentInterrupt(params, () => {}),
+      error => ({ content: [{ type: "text" as const, text: `Rex Escape failed: ${error.message}` }], details: { error: error.message } }),
+    );
+  }
   if (running.coreHost && sendEscapeKey === sendEscape) {
     return sendCoreEscape(running.coreHost).then(
       () => handleSubagentInterrupt(params, () => {}),
@@ -1420,14 +1503,14 @@ async function handleSubagentTerminate(
       const capture = running.nativeCapture ?? running.nativePartialCapture;
       const captureText = capture?.capture.complete ? "Current-job capture is complete." : `Capture is incomplete/partial; raw stdout retained at ${running.nativeCapturePaths?.stdout}.`;
       return { content: [{ type: "text" as const, text: confirmed
-        ? `Native entry/pipeline and Core program closure confirmed for "${running.name}". Unrecorded descendants are not certified. ${captureText}`
+        ? `Native entry/pipeline and ${running.rexHost ? "Rex wrapper" : "Core program"} closure confirmed for "${running.name}". Unrecorded descendants are not certified. ${captureText}`
         : "Native termination remains unconfirmed." }],
         details: { id: running.id, status: confirmed ? running.nativeState!.control.status === "none" ? "exited" : "terminated" : "termination_requested_unconfirmed", runner: running.nativeJob!.nativeReference.runner,
-          hostEvidence: { ...running.coreHost!, terminal: running.nativeHostTerminal, nativeEntry: running.nativeEntryProof }, outputFile: running.nativeCapturePaths?.stdout, outputCapture: capture?.capture } };
+          hostEvidence: nativeHostEvidence(running), outputFile: running.nativeCapturePaths?.stdout, outputCapture: capture?.capture } };
     } catch (error) {
       running.nativeDiagnostic = recordCoreCleanupFailure(running, error);
       return { content: [{ type: "text" as const, text: `Native termination/cleanup unconfirmed: ${running.nativeDiagnostic}` }],
-        details: { id: running.id, error: "termination-unconfirmed", hostEvidence: { ...running.coreHost!, terminal: running.nativeHostTerminal, nativeEntry: running.nativeEntryProof },
+        details: { id: running.id, error: "termination-unconfirmed", hostEvidence: nativeHostEvidence(running),
           outputFile: running.nativeCapturePaths?.stdout, outputCapture: (running.nativeCapture ?? running.nativePartialCapture)?.capture } };
     }
   }
@@ -1470,10 +1553,12 @@ async function handleSubagentTerminate(
   running.terminationRequestState = "pending";
   running.terminationRequestedAt = Date.now();
   if (running.completionState) {
+    // The shared lifecycle calls the pane-close intent "herdr-pane-close" for all non-Core muxes.
     recordVisibleControl(running.completionState, { kind: "terminate-requested", mode: running.coreHost ? "core-terminal-kill" : "herdr-pane-close" });
   }
   try {
     if (running.coreHost) await killCoreTerminal(running.coreHost);
+    else if (running.rexHost) await closeOwnedSubagent(running);
     else await close(running.surface);
   } catch (error: any) {
     running.terminationRequestState = undefined;
@@ -1492,7 +1577,7 @@ async function handleSubagentTerminate(
   }
 
   running.terminationRequestState = "accepted";
-  if (running.completionState && !running.coreHost) confirmOwnedProcessGone(running.completionState);
+  if (running.completionState && !running.coreHost && !running.rexHost) confirmOwnedProcessGone(running.completionState);
   updateWidget();
 
   const confirmed = running.completionState?.core.process.status === "exited" ?? false;
@@ -1706,10 +1791,19 @@ async function launchSubagent(
 
   const agentDefs = options?.nativeDefinition ?? (params.agent ? loadAgentDefaults(params.agent, ctx.cwd) : null);
   if (params.agent && !agentDefs) throw new Error(`Unknown agent: ${params.agent}`);
-  const coreSelected = getMuxBackend() === "herdr-core";
+  const backend = getMuxBackend();
+  const coreSelected = backend === "herdr-core";
   if (agentDefs && ['copilot', 'claude'].includes(agentDefs.definition.runner)) {
     const nativeBackend = process.env.PI_SUBAGENT_MUX?.trim().toLowerCase();
-    if (nativeBackend && (nativeBackend !== 'herdr-core' || !coreSelected)) throw new Error("Native jobs require the herdr-core backend; no fallback is available");
+    const rexSelected = backend === "rex";
+    if (rexSelected) {
+      const policy = agentDefs.definition.native;
+      if (agentDefs.definition.runner !== 'claude' || options?.nativeResume || !policy?.nativeTools
+        || ![...policy.nativeTools, ...policy.allow].every(tool => ['Read', 'Glob', 'Grep'].includes(tool))
+        || Object.keys(policy.mcp).length !== 0 || policy.permissionMode !== 'dontAsk') {
+        throw new Error("Rex native jobs require a one-shot read-only Claude profile (Read/Glob/Grep, dontAsk, no MCP)");
+      }
+    } else if (nativeBackend && (nativeBackend !== 'herdr-core' || !coreSelected)) throw new Error("Native jobs require the herdr-core backend; no fallback is available");
     if (options?.surface) throw new Error("Native jobs cannot reuse a classic surface");
     const resumed = options?.nativeResume;
     const managedSessionId = resumed?.reference.managedSessionId ?? randomUUID();
@@ -1722,14 +1816,15 @@ async function launchSubagent(
     const parentSessionFile = ctx.sessionManager.getSessionFile();
     if (!parentSessionFile) throw new Error("No session file");
     const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId());
-    const nativeOnClosed = options?.nativeLifecycle?.({
+    const nativeOnClosed = rexSelected ? undefined : options?.nativeLifecycle?.({
       callerSessionId: ctx.sessionManager.getSessionId(), reference: nativeJob.nativeReference,
       definitionOrigin: agentDefs.definition.origin!, definitionSha256: agentDefs.definitionSha256!,
       bindings: { parentCwd: nativeJob.context.parentCwd, managedSessionId, todoPathLiteral: nativeJob.context.env.PI_TODO_PATH }, skills,
     }, agentDefs.definition.name, id);
     let launchAttempted = false;
     try {
-      const prepared = await prepareCoreJobLaunch(params.name);
+      const rex = rexSelected ? await resolveRexConnection() : undefined;
+      const prepared = rexSelected ? undefined : await prepareCoreJobLaunch(params.name);
       const launchScriptFile = join(artifactDir, "subagent-scripts", `${id}.${agentDefs.definition.runner}.sh`);
       const wrapperStartFile = join(artifactDir, "subagent-completion", `${id}.native-start.json`);
       const nativeCapturePaths = {
@@ -1745,9 +1840,20 @@ async function launchSubagent(
         nativeDefinition: { origin: agentDefs.definition.origin!, sha256: agentDefs.definitionSha256! },
       };
       launchAttempted = true;
-      const coreHost = await launchOwnedCoreRun(prepared, {
+      const captureCommand = buildNativeCaptureCommand(nativeJob.argv, nativeCapturePaths, id);
+      if (rex) {
+        const rexNativeExitFile = `${nativeCapturePaths.status}.wrapper-exit.json`;
+        const command = buildVisibleWrapperCommand({ piCommand: `(\n${captureCommand}\n)`, runId: id, wrapperStartFile,
+          wrapperExitFile: rexNativeExitFile, wrapperAddress: "rex", nodeExecutable: requireRexNode() });
+        const rexHost = await launchOwnedRexRun(rex, { runId: id, name: params.name, interactive: false,
+          cwd: nativeJob.cwd, script: launchScriptFile, command });
+        return { ...metadata, id, runId: id, rexHost, surface: rexHost.block, launchScriptFile, rexNativeExitFile,
+          rexProcess: { block: rexHost.block, wrapperStartFile }, transcriptStartLine: 0, interactive: false,
+          statusState: createStatusState({ source: "pi", startTimeMs: startTime }) };
+      }
+      const coreHost = await launchOwnedCoreRun(prepared!, {
         runId: id, scriptPath: launchScriptFile, wrapperStartFile,
-        command: buildNativeCaptureCommand(nativeJob.argv, nativeCapturePaths, id),
+        command: captureCommand,
         cwd: nativeJob.cwd, agentDir: getAgentConfigDir(),
         env: { HOME: process.env.HOME || homedir(), COPILOT_AUTO_UPDATE: "false" },
       }, metadata);
@@ -1772,9 +1878,10 @@ async function launchSubagent(
     }
   }
   const launchIntent = resolveVisibleLaunchIntent(params, agentDefs, ctx.cwd);
-  if (coreSelected && options?.surface) throw new Error("Core launches cannot reuse a classic surface");
+  if ((coreSelected || backend === "rex") && options?.surface) throw new Error("Core and Rex launches cannot reuse a classic surface");
   const effectiveInteractive = resolveEffectiveInteractive(params, agentDefs);
   const coreLaunch = coreSelected ? await prepareCoreLaunch(params.name, effectiveInteractive) : undefined;
+  const rexLaunch = backend === "rex" ? await resolveRexConnection() : undefined;
   const effectiveModel = launchIntent.effective.model;
   const effectiveTools = launchIntent.effective.tools?.join(",");
   const effectiveThinking = launchIntent.effective.thinking;
@@ -1804,10 +1911,11 @@ async function launchSubagent(
   // For new surfaces, pause briefly so the shell is ready before sending the command.
   const surfacePreCreated = !!options?.surface;
   const harness = "Pi";
-  let surface = coreLaunch ? "" : options?.surface ?? (await createTaskSurface(params.name, harness));
+  let surface = coreLaunch || rexLaunch ? "" : options?.surface ?? (await createTaskSurface(params.name, harness));
   let coreHost: CoreHostRef | undefined;
+  let rexHost: RexHostRef | undefined;
   if (surfacePreCreated) await setTaskLabel(surface, harness, params.name);
-  if (!surfacePreCreated && !coreLaunch) {
+  if (!surfacePreCreated && !coreLaunch && !rexLaunch) {
     await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
   }
 
@@ -1900,7 +2008,8 @@ async function launchSubagent(
   envParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
   envParts.push(`PI_SUBAGENT_COMPLETION_FILE=${shellEscape(completionPaths.childSnapshot)}`);
   envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
-  envParts.push(coreLaunch ? 'PI_SUBAGENT_SURFACE="$HC_TERMINAL_ID"' : `PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
+  envParts.push(coreLaunch ? 'PI_SUBAGENT_SURFACE="$HC_TERMINAL_ID"'
+    : rexLaunch ? 'PI_SUBAGENT_SURFACE="$REX_BLOCK"' : `PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
   const envPrefix = envParts.join(" ") + " ";
 
   // Pass exactly one task prompt; the child bootstraps skills from launch policy.
@@ -1937,7 +2046,8 @@ async function launchSubagent(
     piCommand,
     runId: id,
     wrapperExitFile: completionPaths.wrapperExit,
-    ...(coreLaunch ? { wrapperStartFile, nodeExecutable: coreLaunch.runtime.node } : {}),
+    ...(coreLaunch ? { wrapperStartFile, nodeExecutable: coreLaunch.runtime.node }
+      : rexLaunch ? { wrapperStartFile, wrapperAddress: "rex", nodeExecutable: requireRexNode() } : {}),
   });
   const launchScriptName = `${(params.name || "subagent")
     .toLowerCase()
@@ -1955,6 +2065,9 @@ async function launchSubagent(
       canSpawnDirectChildren: canSpawnDirectChildren(toolAllowlist ? toolAllowlist.split(",") : null, denySet),
     });
     surface = coreHost.address;
+  } else if (rexLaunch) {
+    rexHost = await launchOwnedRexRun(rexLaunch, { runId: id, name: params.name, interactive: effectiveInteractive, cwd: targetCwdForSession, script: launchScriptFile, command });
+    surface = rexHost.block;
   } else await sendLongCommand(surface, command, {
     scriptPath: launchScriptFile,
     scriptPreamble: [
@@ -1976,6 +2089,8 @@ async function launchSubagent(
     sessionFile: subagentSessionFile,
     piSessionRef: subagentSessionFile,
     coreHost,
+    rexHost,
+    rexProcess: rexHost ? { block: rexHost.block, wrapperStartFile } : undefined,
     artifactDir,
     transcriptStartLine,
     completionState: createVisibleCompletionState(id),
@@ -1999,7 +2114,7 @@ async function launchSubagent(
 
 function recordNativeEvidence(running: RunningSubagent, data: Record<string, unknown> & { kind: AgentRunEvidence["kind"] }) {
   running.nativeState = reduceAgentRunEvidence(running.nativeState!, {
-    ...data, runId: running.runId, sourceId: "core-native-job", sequence: running.nativeSequence = (running.nativeSequence ?? 0) + 1,
+    ...data, runId: running.runId, sourceId: running.rexHost ? "rex-native-job" : "core-native-job", sequence: running.nativeSequence = (running.nativeSequence ?? 0) + 1,
     observedAt: new Date().toISOString(),
   } as AgentRunEvidence);
 }
@@ -2031,9 +2146,70 @@ async function withinNativeStopBudget<T>(operation: Promise<T>, deadline: number
   } finally { clearTimeout(timer!); }
 }
 
+function nativeHostEvidence(running: RunningSubagent): SubagentResult['hostEvidence'] {
+  return running.rexHost ? { ...running.rexHost, nativeEntry: running.nativeEntryProof }
+    : { ...running.coreHost!, terminal: running.nativeHostTerminal, nativeEntry: running.nativeEntryProof };
+}
+
+function removeRexNativeBlock(running: RunningSubagent): Promise<void> {
+  if (running.rexNativeRemoved) return Promise.resolve();
+  // Keep a rejected promise: submission may have reached Rex. Never retry an ambiguous close.
+  running.rexClose ??= closeRexChild(running.rexHost!).then(() => { running.rexNativeRemoved = true; });
+  return running.rexClose;
+}
+
+async function observeRexNative(running: RunningSubagent): Promise<void> {
+  const host = running.rexHost!;
+  recordNativeEvidence(running, { kind: "host-started", hostRef: host.block });
+  for (;;) {
+    try {
+      const observed = observeRexNativeExit({ block: host.block, runId: running.runId, start: running.rexProcess!.wrapperStartFile,
+        exit: running.rexNativeExitFile!, capture: running.nativeCapturePaths! }, running.nativeProcessProbe, running.nativeCaptureRead);
+      if (observed && !observed.output && !running.nativeStopDeadline && await isRexBlockAbsent(host)) {
+        running.rexNativeRemoved = true;
+      }
+      if (observed?.output || (observed && running.rexNativeRemoved)) {
+        running.nativeEntryProof = observed.entry;
+        if (!running.rexNativeRemoved) await withinNativeStopBudget(removeRexNativeBlock(running), nativeStopDeadline(running));
+        running.nativeCapture = observed.output;
+        if (!observed.output) {
+          try { running.nativePartialCapture = readNativePartialCapture(running.nativeCapturePaths!); } catch {}
+        }
+        recordNativeEvidence(running, { kind: "process-exited", exit: { kind: "native", code: observed.output?.nativeExit ?? null, signal: null } });
+        const captured = observed.output ?? running.nativePartialCapture;
+        if (captured) recordNativeEvidence(running, { kind: "job-output-captured", output: captured.output });
+        return;
+      }
+      if (observed && !running.nativeStopDeadline) throw new Error("Original Rex wrapper and native entry are absent, but no correlated wrapper exit was captured");
+      if (running.nativeStopDeadline && Date.now() >= running.nativeStopDeadline) throw new Error("Rex native stop budget expired; original process closure unconfirmed");
+      // Rex's Pi OSC status is not evidence about Claude auth or permissions.
+      // Like Core, this observer never imposes a job deadline or submits input.
+    } catch (error) {
+      running.nativeDiagnostic = recordCoreCleanupFailure(running, error);
+      try { running.nativePartialCapture = readNativePartialCapture(running.nativeCapturePaths!); } catch {}
+      return;
+    }
+    const remaining = running.nativeStopDeadline === undefined ? Infinity : Math.max(0, running.nativeStopDeadline - Date.now());
+    await new Promise(resolve => setTimeout(resolve, Math.min(running.nativePollInterval ?? 1000, remaining)));
+  }
+}
+
 function requestNativeStop(running: RunningSubagent, cause: "abort" | "terminate"): Promise<void> {
   if (running.nativeState?.process.status === "exited" || running.nativeKillAmbiguous) return Promise.resolve();
   const deadline = nativeStopDeadline(running);
+  if (running.rexHost) {
+    running.nativeControlPromise ??= (async () => {
+      // Observe natural completion before classifying a close as an interruption.
+      const observed = observeRexNativeExit({ block: running.rexHost!.block, runId: running.runId, start: running.rexProcess!.wrapperStartFile,
+        exit: running.rexNativeExitFile!, capture: running.nativeCapturePaths! }, running.nativeProcessProbe, running.nativeCaptureRead);
+      if (observed?.output) return;
+      await withinNativeStopBudget(removeRexNativeBlock(running), deadline);
+      running.terminationRequestState = "accepted";
+      recordNativeEvidence(running, cause === "abort" ? { kind: "interrupt-requested", mode: "process-abort" }
+        : { kind: "terminate-requested", mode: "herdr-pane-close" });
+    })();
+    return running.nativeControlPromise;
+  }
   if (!running.nativeControlPromise) {
     const control = () => recordNativeEvidence(running, cause === "abort" ? { kind: "interrupt-requested", mode: "process-abort" } : { kind: "terminate-requested", mode: "core-terminal-kill" });
     running.nativeControlPromise = (async () => {
@@ -2067,6 +2243,10 @@ function requestNativeStop(running: RunningSubagent, cause: "abort" | "terminate
 }
 
 function ensureNativeObservation(running: RunningSubagent): Promise<void> {
+  if (running.rexHost) {
+    if (running.nativeState!.process.status === "exited") return Promise.resolve();
+    return running.nativeObservation ??= observeRexNative(running).finally(() => { running.nativeObservation = undefined; });
+  }
   if (!running.nativeObservation) {
     running.nativeObservation = (async () => {
       let captureFailures = 0;
@@ -2166,20 +2346,27 @@ async function watchNativeSubagent(running: RunningSubagent, signal: AbortSignal
       } catch (error) { running.nativeDiagnostic = recordCoreCleanupFailure(running, error); }
     }
   } finally { combined.removeEventListener("abort", stop); }
-  const projection = projectAgentRunStatus(running.nativeState!);
+  let projection = projectAgentRunStatus(running.nativeState!);
   const captured = running.nativeCapture ?? running.nativePartialCapture;
   const output = captured?.output ?? "";
-  const completion = projectAgentRunCompletion(running.nativeState!, { output });
-  if (projection.terminal && projection.disposition !== "pending" && (running.nativeCapture || (running.nativeEntryProof?.state === "absent" && running.nativeState!.control.status !== "none"))) {
+  if (projection.terminal && projection.disposition !== "pending" && (running.nativeCapture
+    || (running.nativeEntryProof?.state === "absent" && (running.rexNativeRemoved || running.nativeState!.control.status !== "none")))) {
     try { await closeOwnedSubagent(running); releaseRunningSubagent(running.id); }
-    catch (error) { running.nativeDiagnostic = recordCoreCleanupFailure(running, error); }
+    catch (error) {
+      running.nativeDiagnostic = recordCoreCleanupFailure(running, error);
+      if (running.rexHost) {
+        recordNativeEvidence(running, { kind: "transport-failed", message: running.nativeDiagnostic });
+        projection = projectAgentRunStatus(running.nativeState!);
+      }
+    }
   }
+  const completion = projectAgentRunCompletion(running.nativeState!, { output });
   return {
     name: running.name, task: running.task, runner: running.nativeJob!.nativeReference.runner, nativeReference: running.nativeJob!.nativeReference,
-    hostEvidence: { ...running.coreHost!, terminal: running.nativeHostTerminal, nativeEntry: running.nativeEntryProof }, projection, completion,
+    hostEvidence: nativeHostEvidence(running), projection, completion,
     outputCapture: captured?.capture, outputFile: running.nativeCapturePaths!.stdout,
     summary: output || (projection.terminal ? `Native job ${projection.disposition}` : "Native observation unconfirmed; the owned run remains registered. Do not retry its launch."),
-    exitCode: completion?.execution === "normal-exit" ? 0 : 1, elapsed: Math.floor((Date.now() - running.startTime) / 1000),
+    exitCode: completion?.execution === "normal-exit" && (!running.rexHost || running.rexNativeRemoved) ? 0 : 1, elapsed: Math.floor((Date.now() - running.startTime) / 1000),
     errorMessage: running.nativeDiagnostic || completion?.errorMessage,
     nativeDiagnostics: [running.nativeDiagnostic, captured?.diagnostic ? `Native stderr: ${captured.diagnostic}` : undefined, completion?.errorMessage].filter(Boolean).join("\n") || undefined,
     ...(completion?.execution === "terminated" ? { error: "terminated" } : completion?.execution === "aborted" ? { error: "cancelled" } : {}),
@@ -2222,9 +2409,27 @@ async function watchSubagent(
       sessionRef: running.piSessionRef,
       signal: combinedSignal,
       interval: dependencies.visibleInterval ?? 1000,
-      onTick() { observeRunningSubagent(running); },
+      onTick() {
+        observeRunningSubagent(running);
+        const pid = running.completionState?.childPid;
+        if (running.rexHost && running.rexProcess && pid && !running.terminationRequestState
+          && Date.now() - (running.rexObserved?.at ?? 0) >= 5000) {
+          const sample: NonNullable<RunningSubagent["rexObserved"]> = { at: Date.now(), state: running.rexObserved?.state };
+          running.rexObserved = sample;
+          const publish = (state: RexBlockObservation | undefined) => {
+            if (running.rexObserved !== sample || runningSubagents.get(running.id) !== running) return;
+            const changed = sample.state?.blocked !== state?.blocked;
+            sample.state = state;
+            if (changed) updateWidget();
+          };
+          const startup = readWrapperStartRecord(running.rexProcess.wrapperStartFile, running.runId, running.rexHost.block);
+          if (startup.ok) void observeRexBlock(running.rexHost, startup.value.wrapperPid).then(publish, () => publish(undefined));
+          else publish(undefined);
+        }
+      },
       processProbe: dependencies.processProbe,
       coreHost: running.coreHost,
+      rexProcess: running.rexProcess,
     });
 
     terminalObserved = true;
@@ -2262,9 +2467,10 @@ async function watchSubagent(
     const watcherAborted = signal.aborted;
     const moduleAborted = moduleSignal.aborted;
     let paneCloseError: string | undefined;
-    if ((watcherAborted || moduleAborted) && (running.coreHost || running.terminationRequestState !== "accepted")) {
+    if ((watcherAborted || moduleAborted) && (running.coreHost || running.rexHost || running.terminationRequestState !== "accepted")) {
       try {
         await closeOwnedSubagent(running, close);
+        if (running.rexHost) await assertRexProcessExited(running);
       } catch (error) {
         paneCloseError = (error instanceof Error ? error.message : String(error)).slice(0, 500);
       }
@@ -2312,7 +2518,7 @@ async function watchSubagent(
       },
     };
   } finally {
-    if (!running.coreCleanupError && (terminalObserved || signal.aborted || moduleSignal.aborted)) {
+    if (!running.coreCleanupError && !running.rexCleanupError && (terminalObserved || signal.aborted || moduleSignal.aborted)) {
       releaseRunningSubagent(running.id);
     }
   }
@@ -2349,7 +2555,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       console.error(`Native record restore unavailable; native resume remains fail-closed: ${error instanceof Error ? error.message : String(error)}`);
     }
     sessionActive = true;
-    setDirectChildCountProvider(() => runningSubagents.size + pendingOwnedLaunches);
+    setDirectChildCountProvider(() => runningSubagents.size + pendingOwnedLaunches + unconfirmedRexLaunches.size);
   });
 
   // Clean up on session shutdown
@@ -2465,11 +2671,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           startWidgetRefresh();
           startStatusRefresh(pi);
         } catch (error) {
-          if (!running.coreHost) releaseRunningSubagent(running.id);
+          if (!running.coreHost && !running.rexHost) releaseRunningSubagent(running.id);
           watcherAbort.abort("launch_setup_failed");
           try {
             await closeOwnedSubagent(running);
-            if (running.coreHost) releaseRunningSubagent(running.id);
+            if (running.rexHost) await assertRexProcessExited(running);
+            if (running.coreHost || running.rexHost) releaseRunningSubagent(running.id);
           } catch {}
           throw error;
         }
@@ -2539,7 +2746,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                 `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
                 `Until then, move on to other work or tell the user you're waiting.\n\n` +
                 `ID: ${running.id}\nSurface: ${running.surface}` +
-                (running.nativeJob ? `\nRunner: ${running.nativeJob.nativeReference.runner}\nManaged native session: ${running.nativeJob!.nativeReference.managedSessionId}` : `\nSession: ${running.sessionFile}`),
+                (running.rexHost && running.nativeJob ? `\nRunner: Claude over Rex (one-shot; resume unsupported)`
+                  : running.nativeJob ? `\nRunner: ${running.nativeJob.nativeReference.runner}\nManaged native session: ${running.nativeJob.nativeReference.managedSessionId}` : `\nSession: ${running.sessionFile}`),
             },
           ],
           details: {
@@ -2548,7 +2756,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             task: params.task,
             agent: params.agent,
             surface: running.surface,
-            ...(running.nativeJob ? { runner: running.nativeJob.nativeReference.runner, capabilities: running.nativeJob.nativeReference.runner === 'claude' ? claudeJobCapabilities : copilotJobCapabilities, nativeReference: running.nativeJob!.nativeReference, hostEvidence: running.coreHost } : { sessionFile: running.sessionFile }),
+            ...(running.nativeJob ? { runner: running.nativeJob.nativeReference.runner, capabilities: running.rexHost ? rexNativeCapabilities
+              : running.nativeJob.nativeReference.runner === 'claude' ? claudeJobCapabilities : copilotJobCapabilities,
+              nativeReference: running.nativeJob.nativeReference, hostEvidence: nativeHostEvidence(running) } : { sessionFile: running.sessionFile }),
             launchScriptFile: running.launchScriptFile,
             status: "started",
           },
@@ -2932,7 +3142,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           };
         }
 
-        const coreLaunch = getMuxBackend() === "herdr-core" ? await prepareCoreLaunch(name, interactive) : undefined;
+        const backend = getMuxBackend();
+        const coreLaunch = backend === "herdr-core" ? await prepareCoreLaunch(name, interactive) : undefined;
+        const rexLaunch = backend === "rex" ? await resolveRexConnection() : undefined;
 
         // Record the raw nonempty-line offset before resuming so extraction only
         // sees transcript entries appended by this run.
@@ -2993,22 +3205,25 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         resumeEnvParts.push(`${RESUME_POLICY_RESTORE_ENV}=1`);
         resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=${autoExit ? "1" : "0"}`);
         if (coreLaunch) resumeEnvParts.push('PI_SUBAGENT_SURFACE="$HC_TERMINAL_ID"');
+        if (rexLaunch) resumeEnvParts.push('PI_SUBAGENT_SURFACE="$REX_BLOCK"');
         const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
 
         const finishOwnedLaunch = beginOwnedLaunch();
         let surface: string;
         let launchScriptFile: string;
         let coreHost: CoreHostRef | undefined;
+        let rexHost: RexHostRef | undefined;
         const wrapperStartFile = join(artifactDir, "subagent-completion", `${id}.wrapper-start.json`);
         try {
-          surface = coreLaunch ? "" : await createTaskSurface(name, "Pi");
-          if (!coreLaunch) await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+          surface = coreLaunch || rexLaunch ? "" : await createTaskSurface(name, "Pi");
+          if (!coreLaunch && !rexLaunch) await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
 
           const command = buildVisibleWrapperCommand({
             piCommand: `cd ${shellEscape(resumePolicy.cwd)} && ${resumeEnvPrefix}${parts.join(" ")}`,
             runId: id,
             wrapperExitFile: completionPaths.wrapperExit,
-            ...(coreLaunch ? { wrapperStartFile, nodeExecutable: coreLaunch.runtime.node } : {}),
+            ...(coreLaunch ? { wrapperStartFile, nodeExecutable: coreLaunch.runtime.node }
+              : rexLaunch ? { wrapperStartFile, wrapperAddress: "rex", nodeExecutable: requireRexNode() } : {}),
           });
           launchScriptFile = join(
             artifactDir,
@@ -3029,6 +3244,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               sessionFile: sessionPath, artifactDir, startTime, canSpawnDirectChildren: resumePolicyCanSpawn(resumePolicy),
             });
             surface = coreHost.address;
+          } else if (rexLaunch) {
+            rexHost = await launchOwnedRexRun(rexLaunch, { runId: id, name, interactive, cwd: resumePolicy.cwd, script: launchScriptFile, command });
+            surface = rexHost.block;
           } else await sendLongCommand(surface, command, {
             scriptPath: launchScriptFile,
             scriptPreamble: [
@@ -3059,6 +3277,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           sessionFile: sessionPath,
           piSessionRef: sessionPath,
           coreHost,
+          rexHost,
+          rexProcess: rexHost ? { block: rexHost.block, wrapperStartFile } : undefined,
           artifactDir,
           transcriptStartLine,
           completionState: createVisibleCompletionState(id),
@@ -3084,11 +3304,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           startWidgetRefresh();
           startStatusRefresh(pi);
         } catch (error) {
-          if (!running.coreHost) releaseRunningSubagent(running.id);
+          if (!running.coreHost && !running.rexHost) releaseRunningSubagent(running.id);
           watcherAbort.abort("launch_setup_failed");
           try {
             await closeOwnedSubagent(running);
-            if (running.coreHost) releaseRunningSubagent(running.id);
+            if (running.rexHost) await assertRexProcessExited(running);
+            if (running.coreHost || running.rexHost) releaseRunningSubagent(running.id);
           } catch {}
           throw error;
         }

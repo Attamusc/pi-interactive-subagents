@@ -1,0 +1,107 @@
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { Type } from "@sinclair/typebox";
+import { appendFileSync, existsSync, readFileSync, watch } from "node:fs";
+import { join } from "node:path";
+
+export default function (pi) {
+  const root = process.env.PI_CODING_AGENT_DIR!;
+  const owner = process.env.PI_SUBAGENT_NAME ?? "root";
+  const record = (data) => appendFileSync(join(root, "events.jsonl"), JSON.stringify({ owner, pid: process.pid, ...data }) + "\n");
+  let first = true;
+  pi.registerTool({ name: "fixture_question", label: "Fixture question", description: "Open the offline question picker", parameters: Type.Object({}),
+    async execute(_id, _params, _signal, _update, ctx) {
+      record({ event: "question" });
+      await ctx.ui.select("Offline fixture question", ["Continue"]);
+      return { content: [{ type: "text", text: "Question closed" }] };
+    },
+  });
+  pi.on("session_start", (_event, ctx) => record({ event: "start", block: process.env.REX_BLOCK, hasEndpoint: !!process.env.REX_SERVER, muxOverridePresent: !!process.env.PI_SUBAGENT_MUX, session: ctx.sessionManager.getSessionFile() }));
+  pi.on("agent_settled", (_event, ctx) => {
+    record({ event: "settled", results: ctx.sessionManager.getEntries().filter(e => e.type === "custom_message" && e.customType === "subagent_result").map(e => ({ ...e.details, rendered: e.content })) });
+  });
+  pi.on("tool_result", event => {
+    if (owner === "root") record({ event: "tool", tool: event.toolName, details: event.details });
+  });
+  pi.registerProvider("rex-smoke", {
+    name: "Offline Rex fixture", api: "openai-completions", baseUrl: "http://127.0.0.1/unused", apiKey: "fixture-only",
+    models: [{ id: "probe", name: "Probe", reasoning: false, input: ["text"], contextWindow: 100000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+    streamSimple(model, context, options) {
+      const stream = createAssistantMessageEventStream();
+      const result = { role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [], timestamp: Date.now(), stopReason: "stop", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      const last = context.messages.at(-1);
+      const prompt = last?.role === "user" ? (typeof last.content === "string" ? last.content : last.content.map(part => part.text ?? "").join("")) : "";
+      const callTool = (name, args, index = 0) => {
+        const call = { type: "toolCall", id: `${name}-${result.timestamp}-${index}`, name, arguments: args };
+        result.stopReason = "toolUse";
+        result.content.push(call);
+        stream.push({ type: "toolcall_start", contentIndex: index, partial: result });
+        stream.push({ type: "toolcall_end", contentIndex: index, toolCall: call, partial: result });
+      };
+      queueMicrotask(async () => {
+        try {
+          stream.push({ type: "start", partial: result });
+          if (owner === "root" && first) {
+            first = false;
+            result.stopReason = "toolUse";
+            for (const [contentIndex, interactive] of [true, false].entries()) {
+              const name = interactive ? "Visible" : "Background";
+              callTool("subagent", { name, agent: "rex-smoke-leaf", task: `Return ${name}.`, interactive }, contentIndex);
+            }
+          } else if (owner === "root" && prompt === "fixture run native reviewer") {
+            callTool("subagent", { name: "Native reviewer", agent: "rex-smoke-claude", task: "Literal $(fixture) prompt.", interactive: false });
+          } else if (owner === "root" && prompt === "fixture spawn retained") {
+            callTool("subagent", { name: "Retained", agent: "rex-smoke-retained", task: "Return initial marker.", interactive: true });
+          } else if (owner === "root" && prompt === "fixture interrupt retained") {
+            callTool("subagent_interrupt", { name: "Retained" });
+          } else if (owner === "root" && prompt === "fixture terminate retained") {
+            callTool("subagent_terminate", { name: "Retained" });
+          } else if (owner === "root" && prompt === "fixture resume retained") {
+            const started = readFileSync(join(root, "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line))
+              .find(entry => entry.owner === "Retained" && entry.event === "start");
+            callTool("subagent_resume", { name: "Retained", sessionPath: started.session, autoExit: false, message: "Return retained marker." });
+          } else if (owner === "Retained" && prompt === "fixture question") {
+            callTool("fixture_question", {});
+          } else if (owner === "Retained" && prompt === "fixture user takeover") {
+            record({ event: "takeover" });
+            await new Promise<void>(resolve => {
+              const signal = options.signal;
+              if (signal.aborted) resolve();
+              else signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+            record({ event: "interrupted" });
+            result.stopReason = "aborted";
+            result.errorMessage = "Request was aborted";
+            stream.push({ type: "error", reason: "aborted", error: result });
+            stream.end(result);
+            return;
+          } else {
+            if (owner === "Visible" || owner === "Background") await new Promise<void>((resolve, reject) => {
+              const watcher = watch(root, check);
+              const timer = setTimeout(() => { watcher.close(); reject(new Error("Offline fixture release timed out")); }, 18000);
+              function check() {
+                if (!existsSync(join(root, "release"))) return;
+                clearTimeout(timer);
+                watcher.close();
+                resolve();
+              }
+              // Install the watcher first so a release just after the check cannot be missed.
+              check();
+            });
+            const text = owner === "root" ? "parent ready" : `REX_RESULT_${owner}`;
+            result.content.push({ type: "text", text });
+            stream.push({ type: "text_start", contentIndex: 0, partial: result });
+            stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: result });
+            stream.push({ type: "text_end", contentIndex: 0, content: text, partial: result });
+          }
+          stream.push({ type: "done", reason: result.stopReason, message: result });
+        } catch (error) {
+          result.stopReason = "error";
+          result.errorMessage = String(error);
+          stream.push({ type: "error", reason: "error", error: result });
+        }
+        stream.end(result);
+      });
+      return stream;
+    },
+  });
+}

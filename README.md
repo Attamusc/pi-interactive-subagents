@@ -201,6 +201,17 @@ Fake-Core tests cover document placement, client adoption, launch/resume and cle
 
 Escape uses the captured Core owner. Hard termination requests Core terminal kill; removal is a separate cleanup step after completion evidence. Unknown exit is not success, and a still-running original wrapper prevents Pi-disappearance fallback. Failed setup remains in direct-child ownership accounting, including launches whose acknowledgment could not be confirmed. Ordinary shutdown or reload reconciles those runs by their captured endpoint/Core ID, parent, run label and wrapper path; it never submits a replacement launch or targets an ambiguous address. Failed setup reports its tool error once, without a later completion result. Accepted kills are not repeated when only removal needs retrying. Persistent cleanup failure writes a private, bounded recovery descriptor under the run's artifact directory and reports its path on stderr; unknown addresses/PIDs stay unknown. Fatal parent/owner loss is best-effort native policy, not a cleanup guarantee.
 
+### Rex backend
+
+Start `pi` normally inside a Rex terminal on a same-user local Rex API 31 server (tested with Rex 1.0.1). Rex supplies `REX_BLOCK`; the plugin verifies the block and its session using `REX_SERVER` when available, or native `rex whoami` without autostart. No mux environment variable needs to be set manually. Explicit `PI_SUBAGENT_MUX` overrides still win, and existing mux markers take precedence over an inherited Rex block when running inside an inner multiplexer. Set `PI_SUBAGENT_REX_BIN` to an absolute path only to override the bundled CLI.
+
+- **Interactive:** start the Pi child in a split beside the parent without taking focus.
+- **Background:** start the Pi child in an unfocused tab in the same Rex session. The tab and pane both use the task name and short run ID. Rex does not have Herdr Core’s child-agent row/peek presentation.
+
+Placement uses the resolved `interactive` flag. `auto-exit` still controls lifetime independently. `subagent_resume` uses a split when retaining the Pi conversation and a background tab when auto-exiting. Escape goes to the exact child block. Hard-close is a request, not exit proof; the parent still waits for the existing completion evidence. An ambiguous launch reports its unique run label and is not retried or cleaned up by guessing a pane.
+
+Rex also supports one-shot Claude jobs from a trusted read-only profile: `Read`/`Glob`/`Grep`, `dontAsk`, no MCP, and an already trusted workspace. Copilot, broader Claude profiles, and managed native resume still require Herdr Core. Remote Rex connections are not supported by this adapter. To verify Pi placement, visible controls, and the Claude job path with a fake Claude executable on a real disposable Rex server, run `PI_TEST_REX_LIVE=1 PI_TEST_PI_BIN=/absolute/path/to/pi PI_SUBAGENT_REX_BIN=/absolute/path/to/rex node --test test/integration/rex-live.test.ts`. The test starts and stops its own Rex server.
+
 ### Copilot native jobs (development contract 2)
 
 A trusted global-user or installed-package definition may select `runner: copilot` with an explicit `runner-version`, native `model`, `native-allow`/`native-deny` arrays, `workspace-trust: existing|session`, `auto-exit: true`, and effective `interactive: false`. Project native fields and project shadows of trusted native roles fail before launch; origin comes from canonical host discovery, never frontmatter. Ordinary project Pi precedence remains supported. Explicit unknown agent names fail before launch; calls without an agent still launch Pi. Tool schemas reject unknown fields. Errors are scoped to the requested declared name (or filename fallback): a requested invalid native definition or shadow fails, while unrelated invalid files do not disable ordinary Pi roles. Legacy Pi-only symlinks may resolve outside discovery roots but receive no native origin authority; native escapes still fail. Definition hashes cover the same bytes consumed by parsing.
@@ -229,7 +240,7 @@ Development verification consumes the coordinator-verified contract-2 npm tarbal
 
 ### Claude native jobs
 
-Trusted `runner: claude` jobs use Core ownership, private current-job capture and managed native resume. See [Claude native jobs](docs/claude-native-jobs.md) for version, trust, permission, MCP and skill controls.
+Trusted `runner: claude` jobs use private current-job capture. Herdr Core supports managed native resume; Rex supports only the restricted one-shot profile described above. See [Claude native jobs](docs/claude-native-jobs.md) for version, trust, permission, MCP and skill controls.
 
 ### Skill bootstrap
 
