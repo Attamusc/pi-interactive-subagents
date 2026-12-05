@@ -11,6 +11,7 @@ export type RexHostRef = RexConnection & Readonly<{ block: string }>;
 export type RexRun = (exe: string, args: string[]) => Promise<string>;
 export class RexLaunchUnconfirmed extends Error {}
 const exec = promisify(execFile);
+const MIN_REX_API_REVISION = 31;
 const runRex: RexRun = async (exe, args) => (await exec(exe, args, {
   encoding: "utf8", timeout: 5000, maxBuffer: 256 * 1024,
 })).stdout;
@@ -36,10 +37,11 @@ function command(target: Pick<RexConnection, "endpoint" | "executable">, args: s
 
 async function identity(target: Pick<RexConnection, "endpoint" | "executable">, run: RexRun) {
   const reply = JSON.parse(await command(target, ["whoami", "--json"], run));
-  if (reply.api_revision !== 31 || reply.principal?.kind !== "peer" || reply.principal?.transport !== "unix"
+  if (!Number.isSafeInteger(reply.api_revision) || reply.api_revision < MIN_REX_API_REVISION
+    || reply.principal?.kind !== "peer" || reply.principal?.transport !== "unix"
     || reply.principal.uid !== process.getuid?.() || socketPath(reply.endpoint) !== socketPath(target.endpoint)
     || typeof reply.instance_id !== "string" || !reply.instance_id) {
-    throw new Error("Rex backend requires the same-user local Rex API 31 server");
+    throw new Error(`Rex backend requires a same-user local server with Rex API ${MIN_REX_API_REVISION} or newer`);
   }
   return reply.instance_id as string;
 }
