@@ -1,3 +1,5 @@
+import { id, isRexBlockId } from "./rex-id.ts";
+export { isRexBlockId } from "./rex-id.ts";
 import { execFile } from "node:child_process";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
@@ -21,14 +23,6 @@ function socketPath(endpoint: string): string {
   const url = new URL(endpoint);
   if (url.protocol !== "unix:" || url.host || url.search || url.hash) throw new Error("Rex subagents require a local Unix socket");
   return fileURLToPath(`file://${url.pathname}`);
-}
-
-function id(value: unknown, kind: "block" | "session"): value is string {
-  return typeof value === "string" && new RegExp(`^${kind}:[a-zA-Z0-9-]+$`).test(value);
-}
-
-export function isRexBlockId(value: unknown): value is string {
-  return id(value, "block");
 }
 
 function command(target: Pick<RexConnection, "endpoint" | "executable">, args: string[], run: RexRun) {

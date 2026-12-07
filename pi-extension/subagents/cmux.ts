@@ -4,7 +4,7 @@ import { connect } from "node:net";
 import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync, statSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { isRexBlockId } from "./rex.ts";
+import { isRexBlockId } from "./rex-id.ts";
 
 const execFileAsync = promisify(execFile);
 
