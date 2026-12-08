@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url";
 import { closeRexChild, observeRexBlock, resolveRexConnection } from "../../pi-extension/subagents/rex.ts";
 
 // Own the server as well as the test panes: the user's server is never a CLI target.
-test("Rex: Pi placements and lifecycle, blocked status, and a one-shot Claude fixture", { skip: process.env.PI_TEST_REX_LIVE !== "1", timeout: 50000 }, async () => {
+const checkDelegatedDeadline = process.env.PI_TEST_REX_DELEGATED_DEADLINE === '1';
+test("Rex: Pi lifecycle, restricted Claude, and delegated Claude and AGY jobs", { skip: process.env.PI_TEST_REX_LIVE !== "1", timeout: checkDelegatedDeadline ? 125000 : 50000 }, async () => {
   const pi = process.env.PI_TEST_PI_BIN, rex = process.env.PI_SUBAGENT_REX_BIN;
   assert.ok(pi && rex && isAbsolute(pi) && isAbsolute(rex), "Set absolute PI_TEST_PI_BIN and PI_SUBAGENT_REX_BIN");
   const root = realpathSync(mkdtempSync("/tmp/pi-rex-live-"));
@@ -38,14 +39,31 @@ native-deny: [Edit, Write, Bash, Agent]
 ---
 Return fixture findings.
 `);
+  for (const [runner, version] of [["claude", "2.1.325"], ["agy", "1.5.25"]]) {
+    const name = `rex-smoke-delegated-${runner}`;
+    writeFileSync(join(agent, "agents", `${name}.md`), `---\nname: ${name}\nrunner: ${runner}\npermission-policy: harness\nrunner-version: ${version}\nmodel: fixture-model\nauto-exit: true\ninteractive: false\n---\nUse native permissions.\n`);
+  }
   writeFileSync(join(home, ".claude.json"), JSON.stringify({ projects: { [work]: { hasTrustDialogAccepted: true } } }));
   writeFileSync(join(bin, "claude"), `#!/bin/bash
 if [[ "$1" = --version ]]; then printf '2.1.325 (Claude Code)\n'; exit; fi
+if [[ "$*" = *'--output-format json'* ]]; then
+  [[ "$*" != *'--tools '* && "$*" != *'--mcp-config '* && "$*" != *'--permission-mode '* ]] || exit 94
+  [[ "\${@: -1}" = *'Literal $(fixture) prompt.' ]] || exit 95
+  printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"permission_denials":[],"result":"Claude delegated marker"}'
+  exit 0
+fi
 [[ "$*" = *'--tools Read,Glob,Grep --permission-mode dontAsk --permission-prompts none'* ]] || exit 91
 [[ "$*" = *'--mcp-config {"mcpServers":{}}'* ]] || exit 92
 [[ "\${@: -1}" = 'Literal $(fixture) prompt.' ]] || exit 93
 printf '  native fixture finding\n\n'
 printf '  native fixture stderr\n\n' >&2
+`, { mode: 0o700 });
+  writeFileSync(join(bin, "agy"), `#!/bin/bash
+if [[ "$1" = --version ]]; then printf '1.5.25\\n'; exit; fi
+[[ "$*" = *'{"useG1Credits":false}'* && "$*" != *'--mode '* && "$*" != *'--dangerously-skip-permissions'* ]] || exit 96
+if [[ "\${@: -1}" = *'denial fixture'* ]]; then printf 'Permission denied for write_file\\n' >&2; fi
+if [[ "\${@: -1}" = *'deadline fixture'* ]]; then exec /bin/sleep 90; fi
+printf '%s\\n' '{"status":"SUCCESS","response":"AGY delegated marker"}'
 `, { mode: 0o700 });
   writeFileSync(join(agent, "settings.json"), JSON.stringify({
     packages: [], defaultProjectTrust: "never", defaultProvider: "rex-smoke", defaultModel: "probe",
@@ -67,7 +85,7 @@ printf '  native fixture stderr\n\n' >&2
     return reply;
   };
   const rows = () => readFileSync(eventsFile, "utf8").split("\n").slice(0, -1).filter(Boolean).map(line => JSON.parse(line));
-  function waitFor<T>(read: () => T | undefined): Promise<T> {
+  function waitFor<T>(read: () => T | undefined, timeoutMs = 12000): Promise<T> {
     return new Promise((resolve, reject) => {
       const finish = (error?: unknown, result?: T) => {
         stop.close(); clearTimeout(timeout);
@@ -78,7 +96,7 @@ printf '  native fixture stderr\n\n' >&2
         catch (error) { finish(error); }
       };
       const stop = watch(eventsFile, check);
-      const timeout = setTimeout(() => finish(new Error("Offline agent fixture did not produce the expected evidence")), 12000);
+      const timeout = setTimeout(() => finish(new Error("Offline agent fixture did not produce the expected evidence")), timeoutMs);
       check();
     });
   }
@@ -186,6 +204,33 @@ printf '  native fixture stderr\n\n' >&2
     assert.equal(review.nativeDiagnostics, "Native stderr:   native fixture stderr\n\n");
     assert.equal(review.hostEvidence.nativeEntry.state, "absent");
     assert.deepEqual(blocks(), [anchor]);
+    send(anchor!, "fixture run harness delegates");
+    const delegated = await waitFor(() => rows().find(e => e.owner === "root" && e.event === "settled"
+      && e.results.filter(r => r.name.startsWith("Delegated ")).length === 3)?.results.filter(r => r.name.startsWith("Delegated ")));
+    for (const job of delegated) {
+      assert.equal(job.nativeReference.selector.kind, "one-shot");
+      assert.equal(job.capabilities.resume, "unsupported");
+      assert.equal(job.capabilities.timeout, "process-deadline");
+      assert.equal(job.hostEvidence.nativeEntry.state, "absent");
+      if (job.name === "Delegated denied") {
+        assert.equal(job.exitCode, 1);
+        assert.match(job.errorMessage, /denied a permission request/);
+        assert.doesNotMatch(job.rendered, /AGY delegated marker/);
+      } else {
+        assert.equal(job.exitCode, 0, job.nativeDiagnostics);
+        assert.match(job.rendered, new RegExp(job.runner === "agy" ? "AGY delegated marker" : "Claude delegated marker"));
+      }
+    }
+    assert.deepEqual(blocks(), [anchor]);
+    if (checkDelegatedDeadline) {
+      send(anchor!, "fixture run delegated deadline");
+      const timedOut = await waitFor(() => rows().filter(e => e.owner === "root" && e.event === "settled")
+        .flatMap(e => e.results).find(r => r.name === "Deadline AGY"), 77000);
+      assert.equal(timedOut.exitCode, 1);
+      assert.equal(timedOut.completion.execution, "timed-out");
+      assert.equal(timedOut.hostEvidence.nativeEntry.state, "absent");
+      assert.deepEqual(blocks(), [anchor]);
+    }
   } catch (error) {
     console.error(rows().filter(e => e.event === "start" || e.event === "tool" && e.details?.runner === "claude"));
     const blocks = new Set([anchor, ...rows().map(e => e.block)].filter(Boolean));

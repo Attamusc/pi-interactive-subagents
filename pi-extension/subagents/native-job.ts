@@ -165,7 +165,7 @@ export function prepareNativeJob(definition: NormalizedAgentDefinition, params: 
 }
 
 /** Deliberately narrower than Claude's general ancestor trust: only a verified Git root. */
-function hasExistingClaudeTrust(home: string, cwd: string): boolean {
+export function hasExistingClaudeTrust(home: string, cwd: string): boolean {
   try {
     const config = JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8'));
     const projects = config?.projects;

@@ -210,7 +210,30 @@ Start `pi` normally inside a Rex terminal on a same-user local server with Rex A
 
 Placement uses the resolved `interactive` flag. `auto-exit` still controls lifetime independently. `subagent_resume` uses a split when retaining the Pi conversation and a background tab when auto-exiting. Escape goes to the exact child block. Hard-close is a request, not exit proof; the parent still waits for the existing completion evidence. An ambiguous launch reports its unique run label and is not retried or cleaned up by guessing a pane.
 
-Rex also supports one-shot Claude jobs from a trusted read-only profile: `Read`/`Glob`/`Grep`, `dontAsk`, no MCP, and an already trusted workspace. Copilot, broader Claude profiles, and managed native resume still require Herdr Core. Remote Rex connections are not supported by this adapter. To verify Pi placement, visible controls, and the Claude job path with a fake Claude executable on a real disposable Rex server, run `PI_TEST_REX_LIVE=1 PI_TEST_PI_BIN=/absolute/path/to/pi PI_SUBAGENT_REX_BIN=/absolute/path/to/rex node --test test/integration/rex-live.test.ts`. The test starts and stops its own Rex server.
+Rex also supports one-shot Claude jobs from a trusted read-only profile: `Read`/`Glob`/`Grep`, `dontAsk`, no MCP, and an already trusted workspace. Copilot, broader enforced Claude profiles, and managed native resume still require Herdr Core. Remote Rex connections are not supported by this adapter.
+
+### Delegation with harness permissions
+
+A trusted user or package definition can select `runner: claude` or `runner: agy` and `permission-policy: harness`. For example:
+
+```yaml
+---
+name: neon-delegate
+runner: agy
+permission-policy: harness
+runner-version: 1.5.25
+model: gemini-4-neon-low
+auto-exit: true
+interactive: false
+---
+Inspect the requested change and report findings without editing files.
+```
+
+This is a one-shot, local Rex job. Use Codex or Copilot only through their separately supported routes; they are not part of this permission mode. Pi passes the body as guidance, leaves native tools, MCP servers, plugins, and hooks configured as they already are, and rejects requested enforced restrictions or Pi tool overrides before launch. **The example guidance does not prevent writes.** The person using the profile must trust the workspace and configure the receiving CLI's permissions. Claude requires existing saved native trust; no runner signs in, grants trust, or approves permission prompts on the user's behalf. AGY disables paid-credit fallback for the invocation with the documented [`useG1Credits`](https://antigravity.google/docs/cli/reference/) setting.
+
+The host bounds the invocation to 60 seconds, validates the CLI result separately from process exit, and uses Rex's existing correlated process and block cleanup. A permission denial reported by the CLI or invalid result is a failed delegation, even after exit zero. Google's [headless CLI contract](https://antigravity.google/docs/cli/headless/) puts soft denials on stderr and supplies a JSON result on stdout. AGY jobs with unclassified stderr are rejected rather than reported as successful; the private capture remains available. Fork, managed resume, interactive approval, and runner installation are out of scope. Existing explicit Claude permissions profiles retain their behavior.
+
+To exercise Pi placement and both delegated CLI paths with stub executables on a disposable Rex server, run `PI_TEST_REX_LIVE=1 PI_TEST_PI_BIN=/absolute/path/to/pi PI_SUBAGENT_REX_BIN=/absolute/path/to/rex node --test test/integration/rex-live.test.ts`. The test starts and stops its own Rex server without signing in. Add `PI_TEST_REX_DELEGATED_DEADLINE=1` to exercise the actual 60-second deadline and verify removal after timeout.
 
 ### Copilot native jobs (development contract 2)
 
@@ -240,7 +263,7 @@ Development verification consumes the coordinator-verified contract-2 npm tarbal
 
 ### Claude native jobs
 
-Trusted `runner: claude` jobs use private current-job capture. Herdr Core supports managed native resume; Rex supports only the restricted one-shot profile described above. See [Claude native jobs](docs/claude-native-jobs.md) for version, trust, permission, MCP and skill controls.
+Trusted `runner: claude` jobs use private current-job capture. Herdr Core supports managed native resume for explicit permission profiles. Rex supports only the one-shot routes described above. See [Claude native jobs](docs/claude-native-jobs.md) for version, trust, permission, MCP and skill controls.
 
 ### Skill bootstrap
 

@@ -49,6 +49,14 @@ export default function (pi) {
             }
           } else if (owner === "root" && prompt === "fixture run native reviewer") {
             callTool("subagent", { name: "Native reviewer", agent: "rex-smoke-claude", task: "Literal $(fixture) prompt.", interactive: false });
+          } else if (owner === "root" && prompt === "fixture run harness delegates") {
+            for (const [index, [name, runner, task]] of [
+              ["Delegated claude", "claude", "Literal $(fixture) prompt."],
+              ["Delegated agy", "agy", "Return the delegation marker."],
+              ["Delegated denied", "agy", "Run the denial fixture."],
+            ].entries()) callTool("subagent", { name, agent: `rex-smoke-delegated-${runner}`, task, interactive: false }, index);
+          } else if (owner === "root" && prompt === "fixture run delegated deadline") {
+            callTool("subagent", { name: "Deadline AGY", agent: "rex-smoke-delegated-agy", task: "Run the deadline fixture.", interactive: false });
           } else if (owner === "root" && prompt === "fixture spawn retained") {
             callTool("subagent", { name: "Retained", agent: "rex-smoke-retained", task: "Return initial marker.", interactive: true });
           } else if (owner === "root" && prompt === "fixture interrupt retained") {

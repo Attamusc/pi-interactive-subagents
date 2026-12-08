@@ -33,6 +33,6 @@
     "@sinclair/typebox": "^0.34.49"
   },
   "dependencies": {
-    "pi-agent-execution": "git+https://github.com/Attamusc/pi-agent-execution.git#28e41f3e47cdebfde3af280f5069a6515a7edbce"
+    "pi-agent-execution": "git+https://github.com/Attamusc/pi-agent-execution.git#cb3eaa5185162a52e39f078af4bf93dcf9275de0"
   }
 }
