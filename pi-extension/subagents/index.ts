@@ -88,7 +88,7 @@ import {
 } from "./activity.ts";
 import { buildVisibleCompletionPaths, buildVisibleWrapperCommand, readWrapperStartRecord, writeCoreRecoveryDescriptor } from "./completion.ts";
 import { observeRexNativeExit } from "./rex-native.ts";
-import { delegatedJobTimeoutMs, prepareDelegatedJob, readDelegatedResult } from "./delegated-job.ts";
+import { prepareDelegatedJob, readDelegatedResult } from "./delegated-job.ts";
 import {
   confirmOwnedProcessGone,
   confirmRexProcessesGone,
@@ -2351,10 +2351,11 @@ function ensureNativeObservation(running: RunningSubagent): Promise<void> {
 }
 
 async function watchNativeSubagent(running: RunningSubagent, signal: AbortSignal): Promise<SubagentResult> {
-  const deadline = running.nativeJob?.delegated ? AbortSignal.timeout(delegatedJobTimeoutMs) : undefined;
+  const timeoutMs = running.nativeJob?.delegated ? running.nativeJob.timeoutMs : undefined;
+  const deadline = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
   const combined = AbortSignal.any([signal, getModuleAbortSignal(), ...(deadline ? [deadline] : [])]);
   const stop = () => {
-    if (deadline?.aborted) recordNativeEvidence(running, { kind: "timeout-fired", timeoutMs: delegatedJobTimeoutMs });
+    if (timeoutMs !== undefined && deadline?.aborted) recordNativeEvidence(running, { kind: "timeout-fired", timeoutMs });
     if (getModuleAbortSignal().aborted) running.nativeObserverDetached = true;
     void requestNativeStop(running, "abort").catch(error => { running.nativeDiagnostic = recordCoreCleanupFailure(running, error); });
   };
