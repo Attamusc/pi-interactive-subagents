@@ -33,13 +33,13 @@ for (const runner of ['claude', 'agy'] as const) {
     const job = prepareDelegatedJob(parsed.definition, params, context);
     assert.equal(job.cwd, work);
     assert.equal(job.nativeReference.selector.kind, 'one-shot');
-    assert.equal(job.timeoutMs, runner === 'claude' ? 300_000 : 60_000);
+    assert.equal(job.timeoutMs, 1_800_000);
     execFileSync(job.argv[0], job.argv.slice(1), { cwd: work, env });
     const argv = readFileSync(logged, 'utf8').split('\0').slice(0, -1);
     assert.equal(argv.at(-1), "Inspect; don't edit.\n\nTask:\nInspect $(bad) literally");
     assert.deepEqual(argv.slice(0, -1), runner === 'claude'
       ? ['--print', '--output-format', 'json', '--model', 'fixture-model', '--permission-prompts', 'none', '--no-session-persistence', '--']
-      : ['--output-format', 'json', '--model', 'fixture-model', '--settings', '{"useG1Credits":false}', '--print-timeout', '60s', '--print']);
+      : ['--output-format', 'json', '--model', 'fixture-model', '--settings', '{"useG1Credits":false}', '--print-timeout', '1800s', '--print']);
   });
 }
 

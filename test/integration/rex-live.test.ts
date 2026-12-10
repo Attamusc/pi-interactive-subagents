@@ -10,7 +10,7 @@ import { closeRexChild, observeRexBlock, resolveRexConnection } from "../../pi-e
 
 // Own the server as well as the test panes: the user's server is never a CLI target.
 const checkDelegatedDeadline = process.env.PI_TEST_REX_DELEGATED_DEADLINE === '1';
-test("Rex: Pi lifecycle, restricted Claude, and delegated Claude and AGY jobs", { skip: process.env.PI_TEST_REX_LIVE !== "1", timeout: checkDelegatedDeadline ? 125000 : 50000 }, async () => {
+test("Rex: Pi lifecycle, restricted Claude, and delegated Claude and AGY jobs", { skip: process.env.PI_TEST_REX_LIVE !== "1", timeout: 50_000 }, async () => {
   const pi = process.env.PI_TEST_PI_BIN, rex = process.env.PI_SUBAGENT_REX_BIN;
   assert.ok(pi && rex && isAbsolute(pi) && isAbsolute(rex), "Set absolute PI_TEST_PI_BIN and PI_SUBAGENT_REX_BIN");
   const root = realpathSync(mkdtempSync("/tmp/pi-rex-live-"));
@@ -60,7 +60,7 @@ printf '  native fixture stderr\n\n' >&2
 `, { mode: 0o700 });
   writeFileSync(join(bin, "agy"), `#!/bin/bash
 if [[ "$1" = --version ]]; then printf '1.5.25\\n'; exit; fi
-[[ "$*" = *'{"useG1Credits":false}'* && "$*" != *'--mode '* && "$*" != *'--dangerously-skip-permissions'* ]] || exit 96
+[[ "$*" = *'{"useG1Credits":false}'* && "$*" = *'--print-timeout 1800s'* && "$*" != *'--mode '* && "$*" != *'--dangerously-skip-permissions'* ]] || exit 96
 if [[ "\${@: -1}" = *'denial fixture'* ]]; then printf 'Permission denied for write_file\\n' >&2; fi
 if [[ "\${@: -1}" = *'deadline fixture'* ]]; then exec /bin/sleep 90; fi
 printf '%s\\n' '{"status":"SUCCESS","response":"AGY delegated marker"}'
@@ -225,7 +225,8 @@ printf '%s\\n' '{"status":"SUCCESS","response":"AGY delegated marker"}'
     if (checkDelegatedDeadline) {
       send(anchor!, "fixture run delegated deadline");
       const timedOut = await waitFor(() => rows().filter(e => e.owner === "root" && e.event === "settled")
-        .flatMap(e => e.results).find(r => r.name === "Deadline AGY"), 77000);
+        .flatMap(e => e.results).find(r => r.name === "Deadline AGY"));
+      assert.deepEqual(rows().filter(e => e.event === "deadline-armed").map(e => e.timeoutMs), [1_800_000]);
       assert.equal(timedOut.exitCode, 1);
       assert.equal(timedOut.completion.execution, "timed-out");
       assert.equal(timedOut.hostEvidence.nativeEntry.state, "absent");

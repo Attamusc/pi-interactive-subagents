@@ -7,7 +7,7 @@ import { createServer } from 'node:net';
 import { __test__ } from '../pi-extension/subagents/index.ts';
 import { observeRexNativeExit } from '../pi-extension/subagents/rex-native.ts';
 
-test('Rex Claude jobs preserve owned cleanup and give delegated reviews five minutes', { timeout: 10_000 }, async t => {
+test('Rex Claude jobs preserve owned cleanup and use the delegated deadline', { timeout: 10_000 }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'rex-native-')));
   const socket = join(root, 'rex.sock');
   const server = createServer();
@@ -113,7 +113,7 @@ console.log(JSON.stringify(response));
   const delegatedResult = await __test__.watchSubagent(delegated, new AbortController().signal);
   const budgets = timeout.mock.calls.map(call => call.arguments[0]);
   timeout.mock.restore();
-  assert.ok(budgets.includes(300_000), `Expected the five-minute Claude budget; observed ${budgets}`);
+  assert.ok(budgets.includes(1_800_000), `Expected the 30-minute Claude budget; observed ${budgets}`);
   assert.equal(delegatedResult.exitCode, 0, delegatedResult.nativeDiagnostics);
   assert.equal(delegatedResult.summary, 'delegated result');
   assert.equal(delegated.rexNativeRemoved, true);

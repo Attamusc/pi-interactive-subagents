@@ -5,8 +5,7 @@ import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { requireTrustedNativeOrigin, type NormalizedAgentDefinition } from 'pi-agent-execution';
 import { hasExistingClaudeTrust, type NativeHostContext, type NativeJobParams } from './native-job.ts';
 
-const claudeTimeoutMs = 5 * 60_000;
-const agyTimeoutMs = 60_000;
+const delegatedJobTimeoutMs = 30 * 60_000;
 
 export function prepareDelegatedJob(definition: NormalizedAgentDefinition, params: NativeJobParams, context: NativeHostContext) {
   requireTrustedNativeOrigin(definition.origin);
@@ -42,7 +41,6 @@ export function prepareDelegatedJob(definition: NormalizedAgentDefinition, param
   const version = execFileSync(binary, ['--version'], { env, cwd, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   const expected = runner === 'claude' ? `${policy.runnerVersion} (Claude Code)` : policy.runnerVersion;
   if (version !== expected) throw new Error(`Installed ${runner} does not match runner-version ${policy.runnerVersion}`);
-  const timeoutMs = runner === 'claude' ? claudeTimeoutMs : agyTimeoutMs;
   const argv = runner === 'claude' ? [
     '/bin/bash', '--noprofile', '--norc', '-c',
     'if [[ "$HOME" != "$1" || -n "${CLAUDE_CONFIG_DIR:-}" || -n "${CLAUDE_CODE_IGNORE_PERSISTED_TRUST:-}" ]]; then printf "%s\\n" "Claude trust context changed" >&2; exit 78; fi\nshift; exec "$@"',
@@ -50,10 +48,10 @@ export function prepareDelegatedJob(definition: NormalizedAgentDefinition, param
     '--print', '--output-format', 'json', '--model', definition.model, '--permission-prompts', 'none', '--no-session-persistence', '--', prompt,
   ] : [
     binary, '--output-format', 'json', '--model', definition.model, '--settings', '{"useG1Credits":false}',
-    '--print-timeout', `${timeoutMs / 1000}s`, '--print', prompt,
+    '--print-timeout', `${delegatedJobTimeoutMs / 1000}s`, '--print', prompt,
   ];
   return {
-    argv, cwd, delegated: true as const, timeoutMs,
+    argv, cwd, delegated: true as const, timeoutMs: delegatedJobTimeoutMs,
     nativeReference: { runner, selector: { kind: 'one-shot' as const, value: context.managedSessionId }, managedSessionId: context.managedSessionId, cwd },
   };
 }
