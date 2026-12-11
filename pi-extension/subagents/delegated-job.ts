@@ -5,7 +5,7 @@ import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { requireTrustedNativeOrigin, type NormalizedAgentDefinition } from 'pi-agent-execution';
 import { hasExistingClaudeTrust, type NativeHostContext, type NativeJobParams } from './native-job.ts';
 
-export const delegatedJobTimeoutMs = 60_000;
+const delegatedJobTimeoutMs = 30 * 60_000;
 
 export function prepareDelegatedJob(definition: NormalizedAgentDefinition, params: NativeJobParams, context: NativeHostContext) {
   requireTrustedNativeOrigin(definition.origin);
@@ -51,7 +51,7 @@ export function prepareDelegatedJob(definition: NormalizedAgentDefinition, param
     '--print-timeout', `${delegatedJobTimeoutMs / 1000}s`, '--print', prompt,
   ];
   return {
-    argv, cwd, delegated: true as const,
+    argv, cwd, delegated: true as const, timeoutMs: delegatedJobTimeoutMs,
     nativeReference: { runner, selector: { kind: 'one-shot' as const, value: context.managedSessionId }, managedSessionId: context.managedSessionId, cwd },
   };
 }

@@ -7,7 +7,7 @@ import { createServer } from 'node:net';
 import { __test__ } from '../pi-extension/subagents/index.ts';
 import { observeRexNativeExit } from '../pi-extension/subagents/rex-native.ts';
 
-test('Rex native launch runs the restricted Claude argv and delivers exact separate capture only after owned close', { timeout: 10_000 }, async t => {
+test('Rex Claude jobs preserve owned cleanup and use the delegated deadline', { timeout: 10_000 }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'rex-native-')));
   const socket = join(root, 'rex.sock');
   const server = createServer();
@@ -17,6 +17,10 @@ test('Rex native launch runs the restricted Claude argv and delivers exact separ
   const bin = join(root, 'bin'); mkdirSync(bin);
   writeFileSync(join(bin, 'claude'), `#!/bin/bash
 if [[ "$1" = --version ]]; then printf '2.1.325 (Claude Code)\\n'; exit; fi
+if [[ "\${@: -1}" = *'delegated budget fixture'* ]]; then
+  printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"permission_denials":[],"result":"delegated result"}'
+  exit
+fi
 [[ "$*" = *'--tools Read,Glob,Grep --permission-mode dontAsk --permission-prompts none'* ]] || exit 91
 [[ "$*" = *'--mcp-config {"mcpServers":{}}'* ]] || exit 92
 [[ "\${@: -1}" = 'literal $() input' ]] || exit 93
@@ -100,6 +104,19 @@ console.log(JSON.stringify(response));
   assert.equal(running.rexNativeRemoved, true);
   assert.equal(result.hostEvidence && 'block' in result.hostEvidence && result.hostEvidence.block, 'block:child');
   assert.equal(result.hostEvidence && 'address' in result.hostEvidence, false);
+
+  const { native, ...identity } = definition;
+  const delegated = await __test__.launchSubagent({ ...params, task: 'delegated budget fixture' }, ctx, {
+    nativeDefinition: { definition: { ...identity, delegated: { runnerVersion: native.runnerVersion } }, definitionSha256: 'fixture' } as any,
+  });
+  const timeout = t.mock.method(AbortSignal, 'timeout');
+  const delegatedResult = await __test__.watchSubagent(delegated, new AbortController().signal);
+  const budgets = timeout.mock.calls.map(call => call.arguments[0]);
+  timeout.mock.restore();
+  assert.ok(budgets.includes(1_800_000), `Expected the 30-minute Claude budget; observed ${budgets}`);
+  assert.equal(delegatedResult.exitCode, 0, delegatedResult.nativeDiagnostics);
+  assert.equal(delegatedResult.summary, 'delegated result');
+  assert.equal(delegated.rexNativeRemoved, true);
 
   const stopped = await __test__.launchSubagent(params, ctx, { nativeDefinition: { definition, definitionSha256: 'fixture' } as any });
   // Model a close that leaves no wrapper status, after both original PIDs are absent.

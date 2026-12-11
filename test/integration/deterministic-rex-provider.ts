@@ -56,6 +56,14 @@ export default function (pi) {
               ["Delegated denied", "agy", "Run the denial fixture."],
             ].entries()) callTool("subagent", { name, agent: `rex-smoke-delegated-${runner}`, task, interactive: false }, index);
           } else if (owner === "root" && prompt === "fixture run delegated deadline") {
+            // Fire only the expected job timer early, without a production timeout override.
+            const timeout = AbortSignal.timeout;
+            AbortSignal.timeout = (ms) => {
+              if (ms !== 1_800_000) return timeout(ms);
+              AbortSignal.timeout = timeout;
+              record({ event: "deadline-armed", timeoutMs: ms });
+              return timeout(1000);
+            };
             callTool("subagent", { name: "Deadline AGY", agent: "rex-smoke-delegated-agy", task: "Run the deadline fixture.", interactive: false });
           } else if (owner === "root" && prompt === "fixture spawn retained") {
             callTool("subagent", { name: "Retained", agent: "rex-smoke-retained", task: "Return initial marker.", interactive: true });
