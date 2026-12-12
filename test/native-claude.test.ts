@@ -21,6 +21,7 @@ test('Claude native jobs use the restricted policy, existing trust and a new UUI
     const context = { parentCwd: root, managedSessionId: 'actor', nativeName: 'a1234567-1234-4567-8123-123456789abc', env: { HOME: root, PATH: bin } };
     const job = prepareNativeJob(definition, params, context);
     assert.equal(job.nativeReference.runner, 'claude');
+    assert.equal(job.permissionPolicy, 'read-only');
     assert.equal(job.nativeReference.selector.kind, 'uuid');
     assert.equal(job.argv[job.argv.indexOf('--session-id') + 1], context.nativeName);
     assert.equal(job.argv.includes('--resume'), false);
@@ -55,9 +56,11 @@ test('Claude native jobs use the restricted policy, existing trust and a new UUI
       assert.equal(runtime.stdout, '');
       assert.match(runtime.stderr, /Unsupported Claude runtime trust override/);
     }
-    const runtime = spawnSync(job.argv[0], job.argv.slice(1), { env: { HOME: root, PATH: bin }, encoding: 'utf8', timeout: 5000 });
-    assert.equal(runtime.status, 0);
-    assert.equal(runtime.stdout.trim(), '2.1.325 (Claude Code)');
+    for (const HOME of [root, join(root, 'other-home')]) {
+      const runtime = spawnSync(job.argv[0], job.argv.slice(1), { env: { HOME, PATH: bin }, encoding: 'utf8', timeout: 5000 });
+      assert.equal(runtime.status, 0);
+      assert.equal(runtime.stdout.trim(), '2.1.325 (Claude Code)');
+    }
     const capture = { stdout: join(root, 'guard.stdout'), stderr: join(root, 'guard.stderr'), status: join(root, 'guard.status') };
     const captured = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', buildNativeCaptureCommand(job.argv, capture, 'claude-guard')], {
       env: { HOME: root, PATH: bin, CLAUDE_CONFIG_DIR: '/trust-override' }, encoding: 'utf8', timeout: 5000,

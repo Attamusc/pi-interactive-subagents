@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import type { NormalizedAgentDefinition } from "pi-agent-execution";
-import { buildSubagentCatalog, canUseRestrictedClaudeOnRex } from "../pi-extension/subagents/capabilities.ts";
+import { buildSubagentCatalog } from "../pi-extension/subagents/capabilities.ts";
+import { canUseClaudeReadOnlyPolicy } from "../pi-extension/subagents/native-job.ts";
 
 function role(name: string, fields: Partial<NormalizedAgentDefinition>, hidden = false) {
   return { name, definition: { name, metadata: {}, ...fields }, disableModelInvocation: hidden };
@@ -72,9 +73,9 @@ test("shares the restricted Claude Rex policy with the launcher", () => {
     runnerVersion: "2.1.325", nativeTools: ["Read", "Glob", "Grep"], permissionMode: "dontAsk" as const,
     workspaceTrust: "existing" as const, allow: [], deny: [], mcp: {},
   } };
-  assert.equal(canUseRestrictedClaudeOnRex(profile), true);
-  assert.equal(canUseRestrictedClaudeOnRex({ ...profile, native: { ...profile.native, allow: ["Bash"] } }), false);
-  assert.equal(canUseRestrictedClaudeOnRex({ ...profile, runner: "copilot" }), false);
+  assert.equal(canUseClaudeReadOnlyPolicy(profile), true);
+  assert.equal(canUseClaudeReadOnlyPolicy({ ...profile, native: { ...profile.native, allow: ["Bash"] } }), false);
+  assert.equal(canUseClaudeReadOnlyPolicy({ ...profile, runner: "copilot" }), false);
 
   const input = { agents: [role("review", profile), role("retired", { ...profile, runner: "copilot" })],
     acp: [], models: [], usingScopedModels: false };

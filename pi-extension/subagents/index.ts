@@ -34,7 +34,8 @@ import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { shellEscape } from "./shell.ts";
 import { resolveNativeSkills } from "./native-skills.ts";
-import { prepareNativeJob, buildNativeCaptureCommand, readNativeCapture, readNativePartialCapture, probeNativeEntry, type NativeEntryProof, type NativeCapturePaths } from "./native-job.ts";
+import { canUseClaudeReadOnlyPolicy, prepareNativeJob, buildNativeCaptureCommand, readNativeCapture, readNativeJsonResult, readNativePartialCapture, probeNativeEntry, type NativeEntryProof, type NativeCapturePaths } from "./native-job.ts";
+import { resolveRunnerVersionRequirement } from "./runner-version.ts";
 import { closeRexChild, isRexBlockAbsent, isRexBlockId, launchRexChild, observeRexBlock, requireRexNode, resolveRexConnection, rexTaskLabel, RexLaunchUnconfirmed, sendRexEscape, type RexBlockObservation, type RexConnection, type RexHostRef } from "./rex.ts";
 
 import {
@@ -63,7 +64,6 @@ import {
 } from "./activity.ts";
 import { buildVisibleCompletionPaths, buildVisibleWrapperCommand, readWrapperStartRecord } from "./completion.ts";
 import { observeRexNativeExit } from "./rex-native.ts";
-import { prepareDelegatedJob, readDelegatedResult } from "./delegated-job.ts";
 import {
   confirmRexProcessesGone,
   createVisibleCompletionState,
@@ -75,7 +75,7 @@ import {
 } from "./completion-watch.ts";
 import { getDirectChildCount, notifyDirectChildCount, setDirectChildCountProvider } from "./ownership.ts";
 import { createAcpBackend } from "./acp-backend.ts";
-import { buildSubagentCatalog, canUseRestrictedClaudeOnRex } from "./capabilities.ts";
+import { buildSubagentCatalog } from "./capabilities.ts";
 import {
   RESUME_POLICY_ENV,
   RESUME_POLICY_RESTORE_ENV,
@@ -282,6 +282,7 @@ function parseVisibleAgentDefinition(path: string, content: string, origin?: Def
   if (!parsed.ok) throw new AgentDefinitionParseError(parsed.diagnostics);
 
   const { definition } = parsed;
+  resolveRunnerVersionRequirement(definition);
   const metadata = definition.metadata;
   return {
     definition,
@@ -550,7 +551,7 @@ function formatWidgetRightLabel(snapshot: StatusSnapshot): string {
 
 const rexNativeCapabilities = { ...claudeJobCapabilities, termination: "rex-block-close", resume: "unsupported" } as const;
 const rexDelegatedCapabilities = { ...rexNativeCapabilities, timeout: "process-deadline" } as const;
-type PreparedNativeJob = (ReturnType<typeof prepareNativeJob> & { delegated?: false }) | ReturnType<typeof prepareDelegatedJob>;
+type PreparedNativeJob = ReturnType<typeof prepareNativeJob>;
 
 type PresentableResult = Pick<
   SubagentResult,
@@ -1547,15 +1548,13 @@ async function launchSubagent(
     const definition = agentDefs!.definition;
     const delegated = definition.delegated !== undefined;
     if (runner !== "claude" && runner !== "agy") throw new Error(`Runner "${runner}" is not supported by Rex subagents.`);
-    if (!delegated && !canUseRestrictedClaudeOnRex(definition)) {
+    if (!delegated && !canUseClaudeReadOnlyPolicy(definition)) {
       throw new Error("Rex native jobs require a one-shot read-only Claude profile (Read/Glob/Grep, dontAsk, no MCP) or a supported Claude/AGY harness-permission profile.");
     }
     const rex = await resolveRexConnection();
     const skills = delegated ? [] : await resolveNativeSkills(definition.skills ?? [], options?.skillCatalog ?? [], ctx.cwd, getAgentConfigDir());
     const jobContext = { parentCwd: ctx.cwd, managedSessionId: randomUUID(), nativeName: randomUUID(), env: { ...process.env }, skills };
-    const nativeJob: PreparedNativeJob = delegated
-      ? prepareDelegatedJob(definition, params, jobContext)
-      : prepareNativeJob(definition, params, jobContext);
+    const nativeJob = prepareNativeJob(definition, params, jobContext);
     if (!ctx.sessionManager.getSessionFile()) throw new Error("No session file");
     const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId());
     const launchScriptFile = join(artifactDir, "subagent-scripts", `${id}.${runner}.sh`);
@@ -1830,9 +1829,9 @@ async function observeRexNative(running: RunningSubagent): Promise<void> {
           try { running.nativePartialCapture = readNativePartialCapture(running.nativeCapturePaths!); } catch {}
         }
         recordNativeEvidence(running, { kind: "process-exited", exit: { kind: "native", code: observed.output?.nativeExit ?? null, signal: null } });
-        if (running.nativeJob?.delegated) {
+        if (running.nativeJob?.permissionPolicy === "harness") {
           if (observed.output) {
-            const result = readDelegatedResult(running.nativeJob.nativeReference.runner, observed.output);
+            const result = readNativeJsonResult(running.nativeJob.nativeReference.runner, observed.output);
             running.nativeCapture = { ...observed.output, output: result.output, diagnostic: "" };
             if (result.error) {
               running.nativeDiagnostic = result.error;
@@ -1881,7 +1880,7 @@ function ensureNativeObservation(running: RunningSubagent): Promise<void> {
 }
 
 async function watchNativeSubagent(running: RunningSubagent, signal: AbortSignal): Promise<SubagentResult> {
-  const timeoutMs = running.nativeJob?.delegated ? running.nativeJob.timeoutMs : undefined;
+  const timeoutMs = running.nativeJob?.timeoutMs;
   const deadline = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
   const combined = AbortSignal.any([signal, getModuleAbortSignal(), ...(deadline ? [deadline] : [])]);
   const stop = () => {
@@ -1901,7 +1900,7 @@ async function watchNativeSubagent(running: RunningSubagent, signal: AbortSignal
     }
   } finally { combined.removeEventListener("abort", stop); }
   let projection = projectAgentRunStatus(running.nativeState!);
-  const captured = running.nativeCapture ?? (running.nativeJob?.delegated ? undefined : running.nativePartialCapture);
+  const captured = running.nativeCapture ?? (running.nativeJob?.permissionPolicy === "harness" ? undefined : running.nativePartialCapture);
   const output = captured?.output ?? "";
   if (projection.terminal && projection.disposition !== "pending" && (running.nativeCapture
     || (running.nativeEntryProof?.state === "absent" && (running.rexNativeRemoved || running.nativeState!.control.status !== "none")))) {
@@ -2269,7 +2268,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                 `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
                 `Until then, move on to other work or tell the user you're waiting.\n\n` +
                 `ID: ${running.id}\nSurface: ${running.surface}` +
-                (running.nativeJob ? `\nRunner: ${running.nativeJob.nativeReference.runner === 'agy' ? 'Antigravity' : 'Claude'} over Rex (one-shot; resume unsupported${running.nativeJob.delegated ? '; harness permissions' : ''})`
+                (running.nativeJob ? `\nRunner: ${running.nativeJob.nativeReference.runner === 'agy' ? 'Antigravity' : 'Claude'} over Rex (one-shot; resume unsupported${running.nativeJob.permissionPolicy === "harness" ? '; harness permissions' : ''})`
                   : `\nSession: ${running.sessionFile}`),
             },
           ],
@@ -2279,7 +2278,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             task: params.task,
             agent: params.agent,
             surface: running.surface,
-            ...(running.nativeJob ? { runner: running.nativeJob.nativeReference.runner, capabilities: running.nativeJob.delegated ? rexDelegatedCapabilities : rexNativeCapabilities,
+            ...(running.nativeJob ? { runner: running.nativeJob.nativeReference.runner, capabilities: running.nativeJob.timeoutMs === undefined ? rexNativeCapabilities : rexDelegatedCapabilities,
               nativeReference: running.nativeJob.nativeReference, hostEvidence: nativeHostEvidence(running) } : { sessionFile: running.sessionFile }),
             launchScriptFile: running.launchScriptFile,
             status: "started",

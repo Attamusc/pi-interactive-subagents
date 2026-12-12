@@ -1,16 +1,10 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import type { NormalizedAgentDefinition } from "pi-agent-execution";
+import { canUseClaudeReadOnlyPolicy } from "./native-job.ts";
+import { resolveRunnerVersionRequirement, type RunnerVersionRequirement } from "./runner-version.ts";
 
 const MAX_ROWS = 24;
-const READ_ONLY_CLAUDE_TOOLS = ["Read", "Glob", "Grep"];
-
-export function canUseRestrictedClaudeOnRex(definition: NormalizedAgentDefinition): boolean {
-  const policy = definition.native;
-  return definition.runner === "claude" && policy?.nativeTools !== undefined &&
-    [...policy.nativeTools, ...policy.allow].every((tool) => READ_ONLY_CLAUDE_TOOLS.includes(tool)) &&
-    Object.keys(policy.mcp).length === 0 && policy.permissionMode === "dontAsk";
-}
 
 export type AcpCatalogEntry = {
   name: string;
@@ -48,6 +42,7 @@ type Target = {
   configuredModel: string | null;
   configuredThinking: string | null;
   requiredRunnerVersion?: string;
+  runnerVersionPolicy?: RunnerVersionRequirement["policy"];
   placement: string;
   permissionPolicy: string;
   status: "unavailable" | "preflight_required";
@@ -89,6 +84,7 @@ export function buildSubagentCatalog(input: {
     const runner = definition.runner ?? "pi";
     const native = runner !== "pi";
     const delegated = definition.delegated !== undefined;
+    const version = resolveRunnerVersionRequirement(definition);
     const blockers: string[] = [];
     if (!persistent) blockers.push("Visible or native roles require a persistent Pi parent session.");
     if (!rexParent) blockers.push("The current caller has no Rex block identity.");
@@ -96,7 +92,7 @@ export function buildSubagentCatalog(input: {
 
     if (native) {
       if (delegated && denyTools?.trim()) blockers.push("A harness-permission job cannot inherit the parent's tool deny list.");
-      if (!delegated && !canUseRestrictedClaudeOnRex(definition)) {
+      if (!delegated && !canUseClaudeReadOnlyPolicy(definition)) {
         blockers.push("This native policy does not have a Rex adapter.");
       }
       if (runner === "claude" || runner === "agy") {
@@ -111,7 +107,7 @@ export function buildSubagentCatalog(input: {
       id: `agent:${agent.name}`, runner, dispatch: { agent: agent.name },
       providerRoute: native ? `native:${runner}` : provider ? `pi:${provider}` : null,
       configuredModel: model, configuredThinking: definition.thinking ?? null,
-      ...((definition.delegated ?? definition.native) && { requiredRunnerVersion: (definition.delegated ?? definition.native)!.runnerVersion }),
+      ...(version && { requiredRunnerVersion: version.version, runnerVersionPolicy: version.policy }),
       placement: backend === "rex" ? "rex-local" : "none",
       permissionPolicy: delegated ? "native-harness" : native ? "native-profile" : "pi-role",
       status: blockers.length ? "unavailable" : "preflight_required", blockers,

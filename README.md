@@ -169,9 +169,13 @@ Start `pi` normally inside a Rex terminal on a same-user local server with Rex A
 
 Placement uses the resolved `interactive` flag. `auto-exit` still controls lifetime independently. `subagent_resume` uses a split when retaining the Pi conversation and a background tab when auto-exiting. Escape goes to the exact child block. Hard-close is a request, not exit proof; the parent still waits for the existing completion evidence. An ambiguous launch reports its unique run label and is not retried or cleaned up by guessing a pane.
 
+### Native runner versions
+
+Trusted Claude and AGY profiles can set `runner-version-policy: patch-floor`. The installed CLI must report a stable version on the same major and minor as `runner-version`, with a patch at or above it. For example, `1.5.25` accepts `1.5.30`, but not `1.5.24`, `1.5.30-rc.1`, or `1.6.0`. To move to a new minor, update the profile after checking compatibility. Omit the policy or set it to `exact` when you need the exact build. The extension checks the executable already on PATH; it does not install, update, or substitute a runner.
+
 ### Delegation with harness permissions
 
-A trusted user or package definition can select `runner: claude` or `runner: agy` and `permission-policy: harness`. The installed CLI must match the exact `runner-version`. For example:
+A trusted user or package definition can select `runner: claude` or `runner: agy` and `permission-policy: harness`. For example:
 
 ```yaml
 ---
@@ -179,6 +183,7 @@ name: neon-delegate
 runner: agy
 permission-policy: harness
 runner-version: 1.5.25
+runner-version-policy: patch-floor
 model: gemini-4-neon-low
 auto-exit: true
 interactive: false
@@ -188,13 +193,13 @@ Inspect the requested change and report findings without editing files.
 
 This is a one-shot, local Rex job. Pi passes the body as guidance, leaves native tools, MCP servers, plugins, and hooks configured as they already are, and rejects requested enforced restrictions or Pi tool overrides before launch. **The example guidance does not prevent writes.** The person using the profile must trust the workspace and configure the receiving CLI's permissions. Claude requires existing saved native trust; no runner signs in, grants trust, or approves permission prompts on the user's behalf. AGY disables paid-credit fallback for the invocation with the documented [`useG1Credits`](https://antigravity.google/docs/cli/reference/) setting.
 
-The host allows up to 30 minutes for a delegated Claude or AGY job, including startup. AGY gets the same budget as its print timeout. The host validates the CLI result separately from process exit and uses Rex's correlated process and block cleanup. A permission denial or invalid result is a failed delegation, even after exit zero. Google's [headless CLI contract](https://antigravity.google/docs/cli/headless/) puts soft denials on stderr and supplies a JSON result on stdout. AGY jobs with unclassified stderr are rejected; the private capture remains available. Fork, managed resume, interactive approval, and runner installation are out of scope. The separate restricted Claude route is described below.
+The host allows up to 30 minutes for a delegated Claude or AGY job, including startup. AGY gets the same budget as its print timeout. The host validates the CLI result separately from process exit and uses Rex's correlated process and block cleanup. A permission denial or invalid result is a failed delegation, even after exit zero. Google's [headless CLI contract](https://antigravity.google/docs/cli/headless/) puts soft denials on stderr and supplies a JSON result on stdout. AGY jobs with unclassified stderr are rejected; the private capture remains available. Fork, managed resume, interactive approval, and runner installation are out of scope. The same Claude adapter also supports an explicit read-only tool policy.
 
 To exercise Pi placement and both delegated CLI paths with stub executables on a disposable Rex server, run `PI_TEST_REX_LIVE=1 PI_TEST_PI_BIN=/absolute/path/to/pi PI_SUBAGENT_REX_BIN=/absolute/path/to/rex node --test test/integration/rex-live.test.ts`. The test starts and stops its own Rex server without signing in. Add `PI_TEST_REX_DELEGATED_DEADLINE=1` to verify that Rex removes an AGY job when its deadline fires. The offline fixture verifies the 30-minute budget and accelerates that one timer; other timers and production behavior are unchanged.
 
-### Restricted Claude jobs
+### Claude read-only tool policy
 
-Trusted `runner: claude` definitions can also use the distinct one-shot restricted route: `Read`/`Glob`/`Grep`, `dontAsk`, no MCP, and an already trusted workspace. See [Claude native jobs](docs/claude-native-jobs.md) for the profile and preflight rules.
+The Claude adapter also accepts explicit tool restrictions: `Read`/`Glob`/`Grep`, `dontAsk`, no MCP, and an already trusted workspace. See [Claude native jobs](docs/claude-native-jobs.md) for the profile and preflight rules.
 
 ### Skill bootstrap
 
@@ -206,7 +211,7 @@ The canonical selected skill content and source metadata are stored in the sessi
 
 ## Discover delegation targets
 
-Call `subagent_capabilities({ search: "claude" })` before choosing a route. The optional search matches the target ID, runner, provider route, or configured model. Each target includes the exact selector to pass to `subagent` (`agent` or `acpProfile`), placement, permission policy, available control types, and known blockers. The separate Pi model list reflects the parent's model scope, not the child's eventual authentication.
+Call `subagent_capabilities({ search: "claude" })` before choosing a route. The optional search matches the target ID, runner, provider route, or configured model. Each target includes the exact selector to pass to `subagent` (`agent` or `acpProfile`), placement, permission and version policies, available control types, and known blockers. The separate Pi model list reflects the parent's model scope, not the child's eventual authentication.
 
 `preflight_required` means a target is configured with no known local blocker. It does **not** prove availability: launch still checks Rex identity, workspace trust, native runner version, and supported controls. The catalog does not run configured executables or connect to an ACP socket. An ACP profile whose model cannot be determined without a connection reports it as unknown. Provider-route names identify configured routes, not the model actually executed, and permission policies aren't proof of read-only filesystem isolation.
 
