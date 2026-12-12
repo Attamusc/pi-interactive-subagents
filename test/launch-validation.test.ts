@@ -47,13 +47,31 @@ test("spawn schema and launch seam reject retired and unknown controls, includin
   }
 });
 
-test("registered resume schema rejects retired controls and preserves Pi/native shapes", () => {
+test("legacy terminal markers cannot start or resume Pi without a Rex block", async (t) => {
+  const tools = new Map<string, any>();
+  const env = { REX_BLOCK: undefined, PI_SUBAGENT_MUX: "herdr-core", HC_TERMINAL_SOCKET: "/not-connected",
+    HC_TERMINAL_ID: "t1", TMUX: "/not-connected", PI_DENY_TOOLS: "" };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+  extension({ on() {}, registerTool(tool: any) { tools.set(tool.name, tool); }, registerCommand() {}, registerMessageRenderer() {} } as any);
+  const ctx = { sessionManager: { getSessionFile: () => assert.fail("legacy context accessed a session") } };
+  for (const [name, params] of [["subagent", { name: "Pi", task: "inspect" }], ["subagent_resume", { sessionPath: "/unused" }]]) {
+    const result = await tools.get(name).execute("test", params, undefined, undefined, ctx);
+    assert.equal(result.details.error, "local Rex block required");
+  }
+});
+
+test("registered resume schema accepts only Pi file resume", () => {
   const tools = new Map<string, any>();
   extension({ events: { on() {}, emit() {} }, on() {}, registerTool(tool: any) { tools.set(tool.name, tool); }, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {} } as any);
   const schema = tools.get("subagent_resume").parameters;
   assert.equal(Value.Check(schema, { sessionPath: "/session.jsonl", name: "Pi follow-up" }), true);
-  assert.equal(Value.Check(schema, { managedSessionId: "managed", agent: "native", message: "follow up", autoExit: true }), true);
-  for (const field of ["resumeSessionId", "claudeSessionId", "unknownControl"]) {
+  assert.equal(Value.Check(schema, { sessionPath: "/session.jsonl", message: "follow up", autoExit: true }), true);
+  assert.equal(Value.Check(schema, { managedSessionId: "managed", agent: "native", message: "follow up", autoExit: true }), false);
+  for (const field of ["managedSessionId", "agent", "resumeSessionId", "claudeSessionId", "unknownControl"]) {
     assert.equal(Value.Check(schema, { sessionPath: "/session.jsonl", [field]: "" }), false);
   }
 });

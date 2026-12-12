@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createServer } from 'node:net';
 import { __test__ } from '../pi-extension/subagents/index.ts';
 import { observeRexNativeExit } from '../pi-extension/subagents/rex-native.ts';
 
-test('Rex Claude jobs preserve owned cleanup and use the delegated deadline', { timeout: 10_000 }, async t => {
+test('Rex correlates Pi and Claude capture and keeps the delegated deadline', { timeout: 10_000 }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'rex-native-')));
   const socket = join(root, 'rex.sock');
   const server = createServer();
@@ -39,7 +39,7 @@ if (command === 'whoami') response = { api_revision: 31, principal: { kind: 'pee
 else if (command === 'block' && sub === 'inspect') response = { block: { block_id: 'block:parent', creator_name: 'com.superlogical.terminal' }, session_id: 'session:fixture' };
 else if (command === 'api' && sub === 'call' && args[4] === 'session.new_window') {
   const {window_label, layout: {block}} = JSON.parse(args.at(-1));
-  if (window_label !== block.label || !window_label.startsWith('reviewer [')) process.exit(96);
+  if (window_label !== block.label) process.exit(96);
   const [file, ...argv] = block.options.command;
   const wrapper = spawnSync(file, argv, { cwd: block.options.cwd, env: {...process.env, REX_BLOCK: 'block:child'} });
   if (wrapper.status !== 0) process.exit(94);
@@ -56,34 +56,44 @@ else if (command === 'api' && sub === 'call' && args[4] === 'session.new_window'
 else process.exit(95);
 console.log(JSON.stringify(response));
 `, { mode: 0o700 });
-  const env = { HOME: root, PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, PI_SUBAGENT_MUX: 'rex', REX_BLOCK: 'block:parent', REX_SERVER: socket, PI_SUBAGENT_REX_BIN: rex,
+  const env = { HOME: root, PI_CODING_AGENT_DIR: root, PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, REX_BLOCK: 'block:parent', REX_SERVER: socket, PI_SUBAGENT_REX_BIN: rex,
     CLAUDE_CONFIG_DIR: undefined, CLAUDE_CODE_IGNORE_PERSISTED_TRUST: undefined, BASH_ENV: undefined };
   for (const [key, value] of Object.entries(env)) {
     const prior = process.env[key];
     t.after(() => { if (prior === undefined) delete process.env[key]; else process.env[key] = prior; });
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
-  const definition: any = { name: 'reviewer', runner: 'claude', model: 'opus',
-    origin: { kind: 'global-user', canonicalPath: join(root, 'reviewer.md'), canonicalRoot: root },
-    metadata: { 'auto-exit': true, interactive: false }, native: { runnerVersion: '2.1.325', workspaceTrust: 'existing',
-      nativeTools: ['Read', 'Glob', 'Grep'], permissionMode: 'dontAsk', allow: ['Read'], deny: ['Edit', 'Write', 'Bash', 'Agent'], mcp: {} } };
-  const params = { name: 'reviewer', task: 'literal $() input' };
+  const agentDir = join(root, 'agents');
+  mkdirSync(agentDir);
+  const profile = `---
+name: reviewer
+runner: claude
+model: opus
+runner-version: 2.1.325
+workspace-trust: existing
+auto-exit: true
+interactive: false
+native-tools: [Read, Glob, Grep]
+permission-mode: dontAsk
+native-allow: [Read]
+native-deny: [Edit, Write, Bash, Agent]
+---
+Inspect the fixture.
+`;
+  const agentPath = join(agentDir, 'reviewer.md');
+  const params = { name: 'reviewer', agent: 'reviewer', task: 'literal $() input' };
   const ctx = { cwd: root, sessionManager: { getSessionFile: () => join(root, 'session.jsonl'), getSessionDir: () => root, getSessionId: () => 'fixture' } };
-  for (const [invalid, options] of [
-    [{ ...definition, native: { ...definition.native, nativeTools: ['Bash'] } }, {}],
-    [{ ...definition, native: { ...definition.native, allow: ['Read', 'Write'] } }, {}],
-    [{ ...definition, native: { ...definition.native, permissionMode: 'manual' } }, {}],
-    [{ ...definition, native: { ...definition.native, mcp: { fixture: {} } } }, {}],
-    [{ ...definition, runner: 'copilot' }, {}],
-    [definition, { nativeResume: {} as any }],
-  ] as const) {
-    await assert.rejects(__test__.launchSubagent(params, ctx,
-      { ...options, nativeDefinition: { definition: invalid, definitionSha256: 'fixture' } as any }), /one-shot read-only Claude/);
+  for (const [line, replacement] of [
+    ['native-tools: [Read, Glob, Grep]', 'native-tools: [Bash]'],
+    ['native-allow: [Read]', 'native-allow: [Read, Write]'],
+    ['permission-mode: dontAsk', 'permission-mode: manual'],
+    ['permission-mode: dontAsk', 'permission-mode: dontAsk\nmcp:\n  fixture:\n    command: /usr/bin/false'],
+  ]) {
+    writeFileSync(agentPath, profile.replace(line, replacement));
+    await assert.rejects(__test__.launchSubagent(params, ctx), /one-shot read-only Claude/i);
   }
-  const running = await __test__.launchSubagent(params, ctx, {
-    nativeDefinition: { definition, definitionSha256: 'fixture' } as any,
-    nativeLifecycle() { assert.fail('Rex one-shot launch must not register a managed native session'); },
-  });
+  writeFileSync(agentPath, profile);
+  const running = await __test__.launchSubagent(params, ctx);
   const spec = { block: running.rexHost!.block, runId: running.runId, start: running.rexProcess!.wrapperStartFile,
     exit: running.rexNativeExitFile!, capture: running.nativeCapturePaths! };
   assert.equal(observeRexNativeExit({ ...spec, block: 'block:wrong' }), undefined);
@@ -105,10 +115,19 @@ console.log(JSON.stringify(response));
   assert.equal(result.hostEvidence && 'block' in result.hostEvidence && result.hostEvidence.block, 'block:child');
   assert.equal(result.hostEvidence && 'address' in result.hostEvidence, false);
 
-  const { native, ...identity } = definition;
-  const delegated = await __test__.launchSubagent({ ...params, task: 'delegated budget fixture' }, ctx, {
-    nativeDefinition: { definition: { ...identity, delegated: { runnerVersion: native.runnerVersion } }, definitionSha256: 'fixture' } as any,
-  });
+  writeFileSync(join(agentDir, 'delegate.md'), `---
+name: delegate
+description: Delegated Claude budget fixture
+runner: claude
+permission-policy: harness
+runner-version: "2.1.325"
+model: opus
+auto-exit: true
+interactive: false
+---
+Return the fixture result.
+`);
+  const delegated = await __test__.launchSubagent({ name: 'Delegate', agent: 'delegate', task: 'delegated budget fixture' }, ctx);
   const timeout = t.mock.method(AbortSignal, 'timeout');
   const delegatedResult = await __test__.watchSubagent(delegated, new AbortController().signal);
   const budgets = timeout.mock.calls.map(call => call.arguments[0]);
@@ -118,7 +137,7 @@ console.log(JSON.stringify(response));
   assert.equal(delegatedResult.summary, 'delegated result');
   assert.equal(delegated.rexNativeRemoved, true);
 
-  const stopped = await __test__.launchSubagent(params, ctx, { nativeDefinition: { definition, definitionSha256: 'fixture' } as any });
+  const stopped = await __test__.launchSubagent(params, ctx);
   // Model a close that leaves no wrapper status, after both original PIDs are absent.
   rmSync(stopped.rexNativeExitFile!);
   const abort = new AbortController(); abort.abort();
@@ -128,11 +147,11 @@ console.log(JSON.stringify(response));
   assert.equal(interrupted.outputCapture?.complete, false);
   assert.equal(interrupted.summary, '  exact output\n\n');
 
-  const manuallyClosed = await __test__.launchSubagent(params, ctx, { nativeDefinition: { definition, definitionSha256: 'fixture' } as any });
+  const manuallyClosed = await __test__.launchSubagent(params, ctx);
   rmSync(manuallyClosed.rexNativeExitFile!);
   const closedMarker = join(root, 'manually-closed');
   writeFileSync(closedMarker, '');
-  __test__.registerRunningSubagent({ events: { emit() {} } } as any, manuallyClosed);
+  __test__.registerRunningSubagent(manuallyClosed);
   t.after(() => __test__.releaseRunningSubagent(manuallyClosed.id));
   const closed = await __test__.watchSubagent(manuallyClosed, new AbortController().signal, { visibleInterval: 5 });
   assert.equal(closed.exitCode, 1);
@@ -143,12 +162,40 @@ console.log(JSON.stringify(response));
   rmSync(closedMarker);
 
   writeFileSync(join(root, 'retain-child'), '');
-  const retained = await __test__.launchSubagent(params, ctx, { nativeDefinition: { definition, definitionSha256: 'fixture' } as any });
-  __test__.registerRunningSubagent({ events: { emit() {} } } as any, retained);
+  const retained = await __test__.launchSubagent(params, ctx);
+  __test__.registerRunningSubagent(retained);
   t.after(() => __test__.releaseRunningSubagent(retained.id));
   const removalFailed = await __test__.watchSubagent(retained, new AbortController().signal);
   assert.equal(removalFailed.exitCode, 1);
   assert.notEqual(removalFailed.completion?.execution, "normal-exit");
   assert.match(removalFailed.errorMessage ?? '', /Rex block .* removal unconfirmed/);
   assert.equal(__test__.runningSubagents.has(retained.id), true);
+  rmSync(join(root, 'retain-child'));
+  __test__.releaseRunningSubagent(retained.id);
+
+  writeFileSync(join(bin, 'pi'), `#!${process.execPath}
+const fs = require('node:fs');
+fs.writeFileSync(process.env.HOME + '/pi-invocation.json', JSON.stringify({
+  argv: process.argv.slice(2), surface: process.env.PI_SUBAGENT_SURFACE,
+}));
+`, { mode: 0o700 });
+  const task = "Literal '$(fixture)' task.";
+  writeFileSync(ctx.sessionManager.getSessionFile(), JSON.stringify({ type: 'session', version: 3, id: 'fixture', timestamp: new Date().toISOString(), cwd: root }) + '\n');
+  for (const fork of [true, false]) {
+    const pi = await __test__.launchSubagent({ name: 'Pi fixture', task, interactive: false, tools: 'read', fork }, ctx);
+    const { argv, surface } = JSON.parse(readFileSync(join(root, 'pi-invocation.json'), 'utf8'));
+    assert.equal(surface, 'block:child');
+    assert.equal(argv[argv.indexOf('--session') + 1], pi.sessionFile);
+    assert.match(argv[argv.indexOf('-e') + 1], /subagent-done\.ts$/);
+    assert.match(argv[argv.indexOf('--tools') + 1], /^read(?:,|$)/);
+    if (fork) {
+      assert.equal(argv.at(-1), task);
+      assert.equal(argv.filter(arg => arg === task).length, 1);
+      assert.ok(pi.transcriptStartLine > 0);
+    } else {
+      assert.match(argv.at(-1), /^@/);
+      assert.equal(readFileSync(argv.at(-1).slice(1), 'utf8').split(task).length, 2);
+      assert.ok(!argv.some(arg => arg.includes(task)));
+    }
+  }
 });

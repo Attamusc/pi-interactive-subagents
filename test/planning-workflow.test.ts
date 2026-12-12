@@ -93,10 +93,8 @@ test("actual plan command injects candidate skill and support path; iterate rema
     registerCommand(name: string, command: any) { commands.set(name, command); },
     sendUserMessage(message: string) { messages.push(message); }, getAllTools() { return []; } };
   extension(api as any);
-  const previousMux = process.env.PI_SUBAGENT_MUX;
-  const previousSocket = process.env.HERDR_SOCKET_PATH;
-  process.env.PI_SUBAGENT_MUX = "herdr";
-  delete process.env.HERDR_SOCKET_PATH;
+  const previousBlock = process.env.REX_BLOCK;
+  process.env.REX_BLOCK = "block:fixture";
   try {
     const ctx = { ui: { notify(message: string) { notices.push(message); } } };
     await commands.get("plan").handler("  ", ctx);
@@ -113,7 +111,6 @@ test("actual plan command injects candidate skill and support path; iterate rema
     await commands.get("iterate").handler("adjust label", ctx);
     assert.match(messages[1], /fork: true/);
   } finally {
-    if (previousMux === undefined) delete process.env.PI_SUBAGENT_MUX; else process.env.PI_SUBAGENT_MUX = previousMux;
-    if (previousSocket === undefined) delete process.env.HERDR_SOCKET_PATH; else process.env.HERDR_SOCKET_PATH = previousSocket;
+    if (previousBlock === undefined) delete process.env.REX_BLOCK; else process.env.REX_BLOCK = previousBlock;
   }
 });

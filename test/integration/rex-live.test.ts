@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
@@ -10,7 +11,8 @@ import { closeRexChild, observeRexBlock, resolveRexConnection } from "../../pi-e
 
 // Own the server as well as the test panes: the user's server is never a CLI target.
 const checkDelegatedDeadline = process.env.PI_TEST_REX_DELEGATED_DEADLINE === '1';
-test("Rex: Pi lifecycle, restricted Claude, and delegated Claude and AGY jobs", { skip: process.env.PI_TEST_REX_LIVE !== "1", timeout: 50_000 }, async () => {
+const checkCouncil = process.env.PI_TEST_REX_COUNCIL === '1';
+test("Rex: Pi lifecycle, restricted Claude, and delegated Claude and AGY jobs", { skip: process.env.PI_TEST_REX_LIVE !== "1", timeout: 50_000 }, async (t) => {
   const pi = process.env.PI_TEST_PI_BIN, rex = process.env.PI_SUBAGENT_REX_BIN;
   assert.ok(pi && rex && isAbsolute(pi) && isAbsolute(rex), "Set absolute PI_TEST_PI_BIN and PI_SUBAGENT_REX_BIN");
   const root = realpathSync(mkdtempSync("/tmp/pi-rex-live-"));
@@ -20,6 +22,16 @@ test("Rex: Pi lifecycle, restricted Claude, and delegated Claude and AGY jobs", 
   symlinkSync(realpathSync(rex), join(bin, "rex"));
   const eventsFile = join(agent, "events.jsonl");
   writeFileSync(eventsFile, "");
+  const snapshot = join(root, "snapshot");
+  const council = checkCouncil ? (() => {
+    const checkout = fileURLToPath(new URL("../..", import.meta.url));
+    const args = ["-C", checkout];
+    const revision = execFileSync("/usr/bin/git", [...args, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    const bytes = execFileSync("/usr/bin/git", [...args, "show", `${revision}:README.md`]);
+    mkdirSync(snapshot);
+    writeFileSync(join(snapshot, "README.md"), bytes);
+    return { revision, digest: createHash("sha256").update(bytes).digest("hex") };
+  })() : undefined;
   for (const [name, autoExit] of [["rex-smoke-leaf", true], ["rex-smoke-retained", false]] as const) {
     writeFileSync(join(agent, "agents", `${name}.md`), `---\nname: ${name}\ndescription: Offline Rex test\nmodel: rex-smoke/probe\nauto-exit: ${autoExit}\nspawning: false\nsession-mode: standalone\n---\nReturn the test marker.\n`);
   }
@@ -43,11 +55,15 @@ Return fixture findings.
     const name = `rex-smoke-delegated-${runner}`;
     writeFileSync(join(agent, "agents", `${name}.md`), `---\nname: ${name}\nrunner: ${runner}\npermission-policy: harness\nrunner-version: ${version}\nmodel: fixture-model\nauto-exit: true\ninteractive: false\n---\nUse native permissions.\n`);
   }
-  writeFileSync(join(home, ".claude.json"), JSON.stringify({ projects: { [work]: { hasTrustDialogAccepted: true } } }));
+  const fixtureTrust = { hasTrustDialogAccepted: true };
+  writeFileSync(join(home, ".claude.json"), JSON.stringify({ projects: { [work]: fixtureTrust, ...(council && { [snapshot]: fixtureTrust }) } }));
   writeFileSync(join(bin, "claude"), `#!/bin/bash
 if [[ "$1" = --version ]]; then printf '2.1.325 (Claude Code)\n'; exit; fi
 if [[ "$*" = *'--output-format json'* ]]; then
   [[ "$*" != *'--tools '* && "$*" != *'--mcp-config '* && "$*" != *'--permission-mode '* ]] || exit 94
+  if [[ "\${@: -1}" = *'Read the frozen council fixture at revision '* ]]; then
+    exec node "$PI_TEST_COUNCIL_PEER" claude "\${@: -1}"
+  fi
   [[ "\${@: -1}" = *'Literal $(fixture) prompt.' ]] || exit 95
   printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"permission_denials":[],"result":"Claude delegated marker"}'
   exit 0
@@ -61,6 +77,9 @@ printf '  native fixture stderr\n\n' >&2
   writeFileSync(join(bin, "agy"), `#!/bin/bash
 if [[ "$1" = --version ]]; then printf '1.5.25\\n'; exit; fi
 [[ "$*" = *'{"useG1Credits":false}'* && "$*" = *'--print-timeout 1800s'* && "$*" != *'--mode '* && "$*" != *'--dangerously-skip-permissions'* ]] || exit 96
+if [[ "\${@: -1}" = *'Read the frozen council fixture at revision '* ]]; then
+  exec node "$PI_TEST_COUNCIL_PEER" agy "\${@: -1}"
+fi
 if [[ "\${@: -1}" = *'denial fixture'* ]]; then printf 'Permission denied for write_file\\n' >&2; fi
 if [[ "\${@: -1}" = *'deadline fixture'* ]]; then exec /bin/sleep 90; fi
 printf '%s\\n' '{"status":"SUCCESS","response":"AGY delegated marker"}'
@@ -72,14 +91,31 @@ printf '%s\\n' '{"status":"SUCCESS","response":"AGY delegated marker"}'
   const config = join(root, "init.lua");
   writeFileSync(config, "-- isolated test\n");
   const endpoint = `unix://${join(root, "rex.sock")}`;
-  const env = { HOME: home, PATH: `${bin}:${dirname(realpathSync(process.execPath))}:/usr/bin:/bin`, TERM: "xterm-256color", PI_OFFLINE: "1", PI_CODING_AGENT_DIR: agent };
+  const profiles = join(root, "acp.json");
+  writeFileSync(profiles, JSON.stringify({ "managed-fixture": {
+    cwd: work, timeoutMs: 8000, command: [realpathSync(process.execPath), fileURLToPath(new URL("./rex-acp-peer.ts", import.meta.url))],
+  } }), { mode: 0o600 });
+  const runtime = join(root, "runtime");
+  mkdirSync(runtime, { mode: 0o700 });
+  const env = { HOME: home, XDG_RUNTIME_DIR: runtime, PATH: `${bin}:${dirname(realpathSync(process.execPath))}:/usr/bin:/bin`, TERM: "xterm-256color", PI_OFFLINE: "1", PI_CODING_AGENT_DIR: agent,
+    PI_SUBAGENT_ACP_CONFIG: profiles, ...(council && {
+      PI_TEST_COUNCIL_CWD: snapshot, PI_TEST_COUNCIL_REVISION: council.revision,
+      PI_TEST_COUNCIL_PEER: fileURLToPath(new URL("./rex-council-fixture.ts", import.meta.url)),
+    }) };
   const cli = (...args: string[]) => execFileSync(rex, ["--autostart=false", "--server", endpoint, "--timeout", "3s", ...args], { env, cwd: work, encoding: "utf8", timeout: 5000, stdio: "pipe" });
   const json = (...args: string[]) => JSON.parse(cli(...args));
-  const proc = spawn(rex, ["server", "run", "--listen", endpoint, "--state-dir", join(root, "state"), "--config", config, "--no-fs"], { env, cwd: work, stdio: "ignore" });
+  const serverArgs = ["server", "run", "--listen", endpoint, "--state-dir", join(root, "state"), "--config", config, "--no-fs"];
+  const proc = council ? spawn("/usr/bin/bwrap", ["--unshare-user", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/",
+    "--dev", "/dev", "--tmpfs", "/tmp", "--bind", root, root, "--ro-bind", snapshot, snapshot, "--", rex, ...serverArgs], { env, cwd: work, stdio: "ignore" })
+    : spawn(rex, serverArgs, { env, cwd: work, stdio: "ignore" });
   const exit = once(proc, "exit");
   const owner = () => {
     const reply = json("whoami", "--json");
-    assert.equal(reply.pid, proc.pid);
+    if (council && reply.pid !== proc.pid) {
+      assert.match(readFileSync(`/proc/${reply.pid}/status`, "utf8"), new RegExp(`^PPid:\\s*${proc.pid}$`, "m"));
+    } else {
+      assert.equal(reply.pid, proc.pid);
+    }
     assert.equal(reply.endpoint, endpoint);
     assert.ok(Number.isSafeInteger(reply.api_revision) && reply.api_revision >= 31);
     return reply;
@@ -104,7 +140,7 @@ printf '%s\\n' '{"status":"SUCCESS","response":"AGY delegated marker"}'
   try {
     await delay(700);
     assert.equal(owner().session_count, 0);
-    const created = json("new", "rex-backend-smoke", "--window", "Parent fixture", "-c", work, "--shell=none", "--env", `REX_SERVER=${endpoint}`, "--json", "--", pi, "--no-mcp", "--no-context-files", "--tools", "subagent,subagent_interrupt,subagent_terminate,subagent_resume", "--thinking", "off", "Run the offline fixture.");
+    const created = json("new", "rex-backend-smoke", "--window", "Parent fixture", "-c", work, "--shell=none", "--env", `REX_SERVER=${endpoint}`, "--json", "--", pi, "--no-mcp", "--no-context-files", "--tools", "subagent,subagent_interrupt,subagent_terminate,subagent_resume,subagent_capabilities", "--thinking", "off", "Run the offline fixture.");
     session = created.session_id;
     anchor = created.initial_windows[0].block_ids[0];
     const children = await waitFor(() => {
@@ -131,6 +167,7 @@ printf '%s\\n' '{"status":"SUCCESS","response":"AGY delegated marker"}'
     const results = await waitFor(() => rows().find(e => e.event === "settled" && e.results.length >= 2)?.results);
     assert.equal(results.length, 2);
     for (const child of children) {
+      assert.equal(child.muxOverridePresent, false, "Rex children use inherited block identity without a mux override");
       const result = results.find(e => e.name === child.owner);
       assert.equal(result?.sessionFile, child.session);
       assert.equal(result?.exitCode, 0);
@@ -199,7 +236,7 @@ printf '%s\\n' '{"status":"SUCCESS","response":"AGY delegated marker"}'
     assert.equal(review.exitCode, 0, review.nativeDiagnostics);
     assert.equal(review.capabilities.resume, "unsupported");
     assert.equal(review.capabilities.timeout, "unsupported");
-    assert.equal(review.capabilities.termination, "herdr-pane-close");
+    assert.equal(review.capabilities.termination, "rex-block-close");
     assert.equal(readFileSync(review.outputFile, "utf8"), "  native fixture finding\n\n");
     assert.equal(review.nativeDiagnostics, "Native stderr:   native fixture stderr\n\n");
     assert.equal(review.hostEvidence.nativeEntry.state, "absent");
@@ -231,6 +268,68 @@ printf '%s\\n' '{"status":"SUCCESS","response":"AGY delegated marker"}'
       assert.equal(timedOut.completion.execution, "timed-out");
       assert.equal(timedOut.hostEvidence.nativeEntry.state, "absent");
       assert.deepEqual(blocks(), [anchor]);
+    }
+    send(anchor!, "fixture query capabilities");
+    const catalog = await waitFor(() => rows().find(e => e.event === "tool" && e.tool === "subagent_capabilities")?.details);
+    assert.equal(catalog.backend, "rex");
+    for (const [id, runner, model] of [
+      ["agent:rex-smoke-delegated-claude", "claude", "fixture-model"],
+      ["agent:rex-smoke-delegated-agy", "agy", "fixture-model"],
+      ["agent:rex-smoke-leaf", "pi", "rex-smoke/probe"],
+      ["acp:managed-fixture", "acp", null],
+    ]) {
+      const target = catalog.targets.find(candidate => candidate.id === id);
+      assert.equal(target?.runner, runner);
+      assert.equal(target.configuredModel, model);
+      assert.equal(target.status, "preflight_required");
+    }
+    assert.ok(catalog.piModels.some(model => model.provider === "rex-smoke" && model.model === "probe"));
+    assert.deepEqual(blocks(), [anchor]);
+
+    send(anchor!, "fixture run managed acp");
+    const acpResult = await waitFor(() => rows().filter(e => e.owner === "root" && e.event === "settled")
+      .flatMap(e => e.results).find(r => r.name === "Managed ACP"));
+    const ack = rows().find(e => e.event === "tool" && e.tool === "subagent" && e.details?.name === "Managed ACP")?.details;
+    assert.equal(ack?.status, "started");
+    assert.equal(acpResult.id, ack.id);
+    assert.deepEqual(acpResult.rexJob, ack.rexJob);
+    assert.equal(acpResult.sessionId, "managed-rex-acp");
+    assert.equal(acpResult.sessionClosed, true);
+    assert.deepEqual(acpResult.workerExit, { status: "exited", exitCode: 0 });
+    assert.match(acpResult.rendered, /Managed ACP worker marker/);
+    const listing = json("api", "call", "-s", session!, "session.list_blocks");
+    assert.equal(listing.blocks.find(block => block.block_id === ack.rexJob.block).placement, "detached");
+    assert.equal(json("block", "call", "-s", session!, "-b", ack.rexJob.block, "process").last_exit.exit_code, 0);
+    if (council) {
+      const before = blocks();
+      send(anchor!, "fixture run council duplicate");
+      await waitFor(() => rows().find(e => e.event === "council-blocked"));
+      assert.deepEqual(blocks(), before);
+      assert.ok(!rows().some(e => e.event === "tool" && e.details?.name?.startsWith("Council ")));
+
+      send(anchor!, "fixture run council");
+      const verdicts = await waitFor(() => rows().find(e => e.event === "settled"
+        && e.results.filter(r => r.name.startsWith("Council ")).length === 3)?.results.filter(r => r.name.startsWith("Council ")));
+      const launches = rows().filter(e => e.event === "tool" && e.tool === "subagent" && e.details?.name?.startsWith("Council "));
+      assert.equal(launches.length, 3);
+      for (const [runner, route] of [["pi", "pi:rex-smoke"], ["claude", "native:claude"], ["agy", "native:agy"]]) {
+        const result = verdicts.find(r => r.name === `Council ${runner}`);
+        const receipt = launches.find(e => e.details.name === result.name).details;
+        assert.equal(result.agent, receipt.agent);
+        if (runner === "pi") {
+          assert.ok(receipt.sessionFile);
+          assert.equal(result.sessionFile, receipt.sessionFile);
+        } else {
+          assert.deepEqual(result.nativeReference, receipt.nativeReference);
+          assert.equal(result.hostEvidence.block, receipt.hostEvidence.block);
+          assert.equal(result.hostEvidence.instance, receipt.hostEvidence.instance);
+          assert.equal(result.hostEvidence.nativeEntry.state, "absent");
+        }
+        assert.equal(result.exitCode, 0, `${runner}: ${result.errorMessage ?? result.nativeDiagnostics ?? ""}`);
+        assert.ok(String(result.rendered).includes(`COUNCIL ${route} ${council.revision} ${council.digest} read-only`));
+      }
+      assert.deepEqual(blocks(), before);
+      t.diagnostic(`Council: Pi, Claude and AGY fixtures read ${council.revision}:${council.digest}, denied writes with EROFS; duplicate routes launched nothing.`);
     }
   } catch (error) {
     console.error(rows().filter(e => e.event === "start" || e.event === "tool" && e.details?.runner === "claude"));

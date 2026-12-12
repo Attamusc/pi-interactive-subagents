@@ -27,6 +27,8 @@ describe("package hygiene", () => {
       files.filter((path: string) => /^pi-extension\/subagents\/[^/]+\.ts$/.test(path)).sort(),
       runtimeSources,
     );
+    assert.ok(files.includes("pi-extension/subagents/acp-worker.mjs"), "pack the managed worker relay");
+    assert.ok(files.includes("skills/council/SKILL.md"), "pack the council skill");
     assert.equal(files.some((path: string) => path === ".jj" || path.startsWith(".jj/")), false);
   });
 });

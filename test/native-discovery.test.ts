@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import * as host from '../pi-extension/subagents/index.ts';
 
 const api = (host as any).__test__;
-const native = '---\nname: worker\nrunner: copilot\nrunner-version: 1.0.106-3\nworkspace-trust: session\nnative-allow: []\nnative-deny: []\nauto-exit: true\ninteractive: false\n---\nWorker';
+const native = '---\nname: worker\nrunner: claude\nrunner-version: 2.1.325\nworkspace-trust: existing\nnative-tools: [Read, Glob, Grep]\npermission-mode: dontAsk\nnative-allow: [Read, Glob, Grep]\nnative-deny: [Edit, Write, Bash, Agent]\nauto-exit: true\ninteractive: false\n---\nWorker';
 function fixture(fn: (roots: any[]) => void) {
   const root = mkdtempSync(join(tmpdir(), 'native-discovery-'));
   const roots = ['package', 'global', 'project'].map(source => {
@@ -15,7 +15,7 @@ function fixture(fn: (roots: any[]) => void) {
   try { fn(roots); } finally { rmSync(root, { recursive: true, force: true }); }
 }
 test('native discovery rejects project policy and frontmatter origin spoofing', () => fixture(roots => {
-  writeFileSync(join(roots[2].path, 'worker.md'), native.replace('runner: copilot', 'origin: global-user\nrunner: copilot'));
+  writeFileSync(join(roots[2].path, 'worker.md'), native.replace('runner: claude', 'origin: global-user\nrunner: claude'));
   assert.throws(() => api.discoverAgentDefinitions(roots, 'worker'), /project|trusted|origin/i);
 }));
 test('native discovery rejects a project Pi shadow rather than losing native policy', () => fixture(roots => {
@@ -41,7 +41,7 @@ test('requested discovery scopes unrelated failures and preserves legacy Pi syml
   const linked = api.discoverAgentDefinitions(roots, 'linked')[0];
   assert.equal(linked.name, 'linked');
   assert.equal(linked.definition.origin, undefined);
-  assert.equal(typeof linked.definitionSha256, 'string');
+  assert.equal(linked.definitionSha256, undefined);
 }));
 
 test('ordinary project Pi definitions retain precedence', () => fixture(roots => {

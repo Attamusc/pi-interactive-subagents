@@ -135,8 +135,47 @@ export async function launchRexChild(host: RexConnection, spec: { cwd: string; l
   }
 }
 
+export async function launchDetachedRexChild(host: RexConnection, spec: {
+  cwd: string; label: string; key: string; argv: readonly string[];
+}, run: RexRun = runRex): Promise<RexHostRef> {
+  if (!isAbsolute(spec.cwd) || !spec.argv[0] || !isAbsolute(spec.argv[0]) || !/^[a-zA-Z0-9-]{1,128}$/.test(spec.key)) {
+    throw new Error("Detached Rex launch requires a configured cwd, executable, and run key");
+  }
+  await checkInstance(host, run);
+  if (await parentSession(host, host.parent, run) !== host.session) throw new Error("Rex parent moved before launch");
+  try {
+    const reply = JSON.parse(await command(host, ["api", "call", "-s", host.session, "session.new_block", JSON.stringify({
+      flavor: "com.superlogical.terminal.shell", label: spec.label, idempotency_key: spec.key,
+      options: { shell: "none", cwd: spec.cwd, command: spec.argv, exit: { on_completion: false } },
+    })], run));
+    if (!id(reply.block_id, "block") || reply.block_id === host.parent) throw new Error("ambiguous Rex launch reply");
+    return { ...host, block: reply.block_id };
+  } catch (error) {
+    throw new RexLaunchUnconfirmed(`Detached Rex launch unconfirmed for ${spec.label} in ${host.session}; no launch retry or guessed cleanup`, { cause: error });
+  }
+}
+
 function checkChild(host: RexHostRef) {
   if (!id(host.block, "block") || host.block === host.parent) throw new Error("Refusing to control a Rex block without a distinct child ID");
+}
+
+export type RexWorkerExit = { status: "exited"; exitCode: number } | { status: "unconfirmed" };
+
+export async function observeDetachedRexExit(host: RexHostRef, run: RexRun = runRex): Promise<RexWorkerExit> {
+  try {
+    checkChild(host);
+    await checkInstance(host, run);
+    let stdout: string | undefined;
+    try { stdout = await command(host, ["wait", "-s", host.session, "--for", "3s", "--json", host.block], run); }
+    catch (error) {
+      // The CLI uses the worker's exit code as its own, including nonzero exits.
+      stdout = (error as { stdout?: string }).stdout;
+    }
+    const reply = stdout ? JSON.parse(stdout) : undefined;
+    if (!Number.isSafeInteger(reply?.exit_code)) return { status: "unconfirmed" };
+    await checkInstance(host, run);
+    return { status: "exited", exitCode: reply.exit_code };
+  } catch { return { status: "unconfirmed" }; }
 }
 
 export type RexBlockObservation = { wrapperPid: number; blocked?: "permission" | "auth" | "question" | "unknown" };

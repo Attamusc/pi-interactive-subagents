@@ -1,7 +1,7 @@
 {
   "name": "pi-interactive-subagents",
   "version": "3.7.2",
-  "description": "Interactive subagents for pi - spawn, orchestrate, and manage sub-agent sessions in cmux/tmux/zellij terminals",
+  "description": "Async Pi subagents and native jobs in Rex, with opt-in headless ACP delegation",
   "keywords": [
     "pi-package"
   ],
@@ -14,8 +14,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.ts test/test.ts",
-    "test:integration": "node --test --test-concurrency=1 test/integration/*.test.ts",
-    "test:integration:herdr-completion": "PI_TEST_DETERMINISTIC_HERDR_LIVE=1 node --test test/integration/deterministic-herdr-completion-live.test.ts"
+    "test:integration": "node --test --test-concurrency=1 test/integration/*.test.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
@@ -25,6 +24,9 @@
   "pi": {
     "extensions": [
       "./pi-extension/subagents/index.ts"
+    ],
+    "skills": [
+      "./skills/council"
     ]
   },
   "devDependencies": {
@@ -33,6 +35,7 @@
     "@sinclair/typebox": "^0.34.49"
   },
   "dependencies": {
+    "@agentclientprotocol/sdk": "1.8.0",
     "pi-agent-execution": "git+https://github.com/Attamusc/pi-agent-execution.git#cb3eaa5185162a52e39f078af4bf93dcf9275de0"
   }
 }
