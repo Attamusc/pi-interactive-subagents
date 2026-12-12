@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { launchRexChild, closeRexChild, observeRexBlock, resolveRexConnection, rexTaskLabel, sendRexEscape, type RexConnection, type RexRun } from "../pi-extension/subagents/rex.ts";
-import { getMuxBackend } from "../pi-extension/subagents/cmux.ts";
+import { launchRexChild, launchDetachedRexChild, observeDetachedRexExit, closeRexChild, observeRexBlock, resolveRexConnection, rexTaskLabel, sendRexEscape, type RexConnection, type RexRun } from "../pi-extension/subagents/rex.ts";
 
 const parent = "block:parent";
 const child = "block:child";
@@ -14,6 +13,9 @@ const spec = { cwd: "/workspace/project", label: "Scout [fixture]", script: "/wo
 
 test("the Rex task name comes first and the run ID still disambiguates it", () => {
   assert.equal(rexTaskLabel("Audit build timings", "a1b2c3d4"), "Audit build timings [a1b2c3d4]");
+  assert.equal(rexTaskLabel("Plan\n\u001b]52;c;SECRET\u0007\u202e task", "id"), "Plan task [id]");
+  assert.equal(rexTaskLabel("☃".repeat(101), "id"), `${"☃".repeat(100)} [id]`);
+  assert.equal(rexTaskLabel("\u001b[31m\u0000", "id"), "Subagent [id]");
 });
 
 function fake(replies: unknown[]) {
@@ -71,6 +73,25 @@ for (const interactive of [true, false]) {
     }
   });
 }
+
+test("managed ACP uses a single detached launch attempt and preserves an independent exit code", async () => {
+  const argv = ["/bin/node", "/fixtures/relay.mjs", "/tmp/fixture.sock"];
+  const spec = { cwd: "/work", label: "Detached", key: "acp-run", argv };
+  const created = fake([identity, parentView, { block_id: child }]);
+  const job = await launchDetachedRexChild(connection, spec, created.run);
+  assert.deepEqual(created.commands[2].slice(0, -1), ["api", "call", "-s", session, "session.new_block"]);
+  assert.deepEqual(JSON.parse(created.commands[2].at(-1)!), {
+    flavor: "com.superlogical.terminal.shell", label: spec.label, idempotency_key: spec.key,
+    options: { shell: "none", cwd: spec.cwd, command: argv, exit: { on_completion: false } },
+  });
+  const partial = fake([identity, parentView, { block_id: parent }]);
+  await assert.rejects(() => launchDetachedRexChild(connection, spec, partial.run), /launch unconfirmed/);
+  assert.equal(partial.commands.length, 3);
+  const nonzero = Object.assign(new Error("Rex returned the child's status"), { stdout: '{"exit_code":5}' });
+  assert.deepEqual(await observeDetachedRexExit(job, fake([identity, nonzero, identity]).run), { status: "exited", exitCode: 5 });
+  assert.deepEqual(await observeDetachedRexExit(job, fake([identity, { error: "missing" }]).run), { status: "unconfirmed" });
+  assert.deepEqual(await observeDetachedRexExit(job, fake([identity, { exit_code: 0 }, { ...identity, instance_id: "new" }]).run), { status: "unconfirmed" });
+});
 
 test("a changed Rex server fails before a pane can be closed", async () => {
   const { run, commands } = fake([{ ...identity, instance_id: "replacement" }]);
@@ -141,28 +162,10 @@ test("Rex default discovery rejects a different block without touching it", asyn
   assert.deepEqual(commands, [["--autostart=false", "--timeout", "3s", "whoami", "--json"]]);
 });
 
-test("Rex detects a native block without configuration and preserves existing mux precedence", () => {
-  const keys = ["PI_SUBAGENT_MUX", "REX_SERVER", "REX_BLOCK", "HC_TERMINAL_SOCKET", "HC_TERMINAL_ID", "HERDR_SOCKET_PATH", "CMUX_SOCKET_PATH", "TMUX", "ZELLIJ", "ZELLIJ_SESSION_NAME", "WEZTERM_UNIX_SOCKET"];
-  const previous = keys.map(key => process.env[key]);
-  try {
-    for (const key of keys) delete process.env[key];
-    process.env.REX_SERVER = endpoint;
-    assert.equal(getMuxBackend(), null, "an endpoint alone is not a terminal identity");
-    delete process.env.REX_SERVER;
-    process.env.REX_BLOCK = "not-a-block";
-    assert.equal(getMuxBackend(), null);
-    process.env.REX_BLOCK = parent;
-    assert.equal(getMuxBackend(), "rex");
-    process.env.HC_TERMINAL_SOCKET = "/tmp/core.sock";
-    process.env.HC_TERMINAL_ID = "t1";
-    assert.equal(getMuxBackend(), "herdr-core");
-    process.env.PI_SUBAGENT_MUX = " Rex ";
-    delete process.env.REX_BLOCK;
-    assert.equal(getMuxBackend(), "rex", "explicit Rex selection cannot silently fall back");
-  } finally {
-    for (const [i, key] of keys.entries()) {
-      if (previous[i] === undefined) delete process.env[key];
-      else process.env[key] = previous[i];
-    }
+test("Rex requires an inherited block before it calls the CLI", async () => {
+  for (const REX_BLOCK of [undefined, "not-a-block"]) {
+    await assert.rejects(() => resolveRexConnection({ REX_BLOCK, REX_SERVER: endpoint }, async () => {
+      assert.fail("Rex CLI must not run without inherited block identity");
+    }), /REX_BLOCK required/);
   }
 });

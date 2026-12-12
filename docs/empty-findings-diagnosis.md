@@ -4,6 +4,8 @@ Date: 2026-10-22
 Scope: TODO-2c6e541f; synthetic completion-observer fixtures only
 Status: diagnostic fix independently verified in synthetic tests; earlier live incidents remain unattributed
 
+> Historical diagnostic record. The Herdr paths referenced below have been retired; see the [Rex requirements](../README.md#requirements) for current support.
+
 ## Observations and limits
 
 Three earlier autonomous scouts returned `Sub-agent exited without new output`;

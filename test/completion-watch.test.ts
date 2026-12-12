@@ -6,7 +6,7 @@ import { dirname as dirnameOfCompletion, join } from "node:path";
 import { tmpdir } from "node:os";
 import { projectAgentRunStatus, reduceAgentRunEvidence } from "pi-agent-execution";
 import { buildVisibleCompletionPaths, buildVisibleWrapperCommand, createChildCompletionRecorder } from "../pi-extension/subagents/completion.ts";
-import { confirmOwnedProcessGone, confirmRexProcessesGone, createVisibleCompletionState, observeVisibleCompletion, recordVisibleControl, waitForVisibleCompletion } from "../pi-extension/subagents/completion-watch.ts";
+import { confirmRexProcessesGone, createVisibleCompletionState, observeVisibleCompletion, recordVisibleControl, waitForVisibleCompletion } from "../pi-extension/subagents/completion-watch.ts";
 
 const tempDirs = new Set<string>();
 function fixture(runId = "run") {
@@ -23,7 +23,9 @@ afterEach(() => {
   tempDirs.clear();
 });
 function writeWrapper(paths: ReturnType<typeof buildVisibleCompletionPaths>, runId: string, status = 0) {
-  execFileSync("/bin/sh", ["-c", buildVisibleWrapperCommand({ piCommand: `/bin/sh -c 'exit ${status}'`, runId, wrapperExitFile: paths.wrapperExit })]);
+  const command = buildVisibleWrapperCommand({ piCommand: `/bin/sh -c 'exit ${status}'`, runId, wrapperExitFile: paths.wrapperExit,
+    wrapperStartFile: join(dirnameOfCompletion(paths.wrapperExit), "wrapper-start.json"), nodeExecutable: process.execPath });
+  execFileSync("/bin/bash", ["--noprofile", "--norc", "-c", command], { env: { REX_BLOCK: "block:fixture" } });
 }
 
 describe("Rex original-process evidence", () => {
@@ -52,7 +54,7 @@ describe("Rex original-process evidence", () => {
     const f = fixture();
     const wrapperStartFile = join(f.dir, "wrapper-start.json");
     const entered = join(f.dir, "entered");
-    const command = buildVisibleWrapperCommand({ runId: "run", wrapperExitFile: f.paths.wrapperExit, wrapperStartFile, wrapperAddress: "rex", nodeExecutable: process.execPath, piCommand: `printf started >> "${entered}"` });
+    const command = buildVisibleWrapperCommand({ runId: "run", wrapperExitFile: f.paths.wrapperExit, wrapperStartFile, nodeExecutable: process.execPath, piCommand: `printf started >> "${entered}"` });
     const argv = ["-c", command];
     const opts = { env: { ...process.env, REX_BLOCK: block }, stdio: "pipe" as const };
     execFileSync("/bin/bash", argv, opts);
@@ -260,32 +262,28 @@ describe("visible parent completion observer", () => {
     f.recorder.record({ kind: "progress", activity: "again", estimated: false });
     observeVisibleCompletion({ state: f.state, childSnapshotFile: f.paths.childSnapshot, wrapperExitFile: f.paths.wrapperExit });
     assert.equal(f.state.core.control.status, "none");
-    recordVisibleControl(f.state, { kind: "terminate-requested", mode: "herdr-pane-close" });
+    recordVisibleControl(f.state, { kind: "terminate-requested", mode: "process-signal" });
     f.recorder.record({ kind: "agent-settled" });
     observeVisibleCompletion({ state: f.state, childSnapshotFile: f.paths.childSnapshot, wrapperExitFile: f.paths.wrapperExit });
     assert.equal(f.state.core.control.status, "terminate-requested");
-  });
-
-  it("confirms only an owned recorded PID disappearing", async () => {
-    const f = fixture();
-    assert.equal(confirmOwnedProcessGone(f.state), false);
-    f.recorder.record({ kind: "progress", estimated: false });
-    observeVisibleCompletion({ state: f.state, childSnapshotFile: f.paths.childSnapshot, wrapperExitFile: f.paths.wrapperExit });
-    assert.equal(confirmOwnedProcessGone(f.state, () => { const error = Object.assign(new Error("gone"), { code: "ESRCH" }); throw error; }), true);
-    assert.deepEqual(f.state.core.process, { status: "exited", exit: { kind: "process-not-found" } });
   });
 
   it("rechecks an accepted termination until the recorded PID disappears", async () => {
     const f = fixture();
     f.recorder.record({ kind: "progress", estimated: false });
     observeVisibleCompletion({ state: f.state, childSnapshotFile: f.paths.childSnapshot, wrapperExitFile: f.paths.wrapperExit });
-    recordVisibleControl(f.state, { kind: "terminate-requested", mode: "herdr-pane-close" });
+    recordVisibleControl(f.state, { kind: "terminate-requested", mode: "process-signal" });
+    const block = "block:fixture";
+    const wrapperStartFile = join(f.dir, "wrapper-start.json");
+    const wrapperPid = process.pid + 1;
+    writeFileSync(wrapperStartFile, JSON.stringify({ version: 1, runId: "run", wrapperPid, address: block, observedAt: new Date().toISOString() }));
     let probes = 0;
     const result = await waitForVisibleCompletion({
       state: f.state, childSnapshotFile: f.paths.childSnapshot, wrapperExitFile: f.paths.wrapperExit,
       sessionFile: f.sessionFile, transcriptStartLine: 0, sessionRef: f.sessionFile,
       signal: new AbortController().signal, interval: 1,
-      processProbe() { if (++probes < 3) return; throw Object.assign(new Error("gone"), { code: "ESRCH" }); },
+      rexProcess: { block, wrapperStartFile },
+      processProbe(pid) { if (pid === wrapperPid && ++probes < 3) return; throw Object.assign(new Error("gone"), { code: "ESRCH" }); },
     });
     assert.equal(probes, 3);
     assert.equal(result.completion.execution, "terminated");

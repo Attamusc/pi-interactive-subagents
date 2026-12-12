@@ -1,12 +1,14 @@
-# Definition-driven Claude jobs
+# One-shot Claude jobs on Rex
 
-This route requires the Claude-enabled execution contract pinned by `package.json` and its lockfile. Use the normal locked install; no local dependency overlay is required. It does not change default Pi agents. Claude jobs require `runner: claude`; the former print/review transport is not supported.
+Use a trusted global-user or installed-package agent definition on local Rex (API 31 or later). Start Pi inside the Rex terminal so it inherits `REX_BLOCK`. Stage profiles outside discovery until approved. The installed Claude CLI must match the exact `runner-version`; the extension neither installs nor updates the CLI.
 
-Stage profiles outside discovery until separately approved. A trusted user/package definition has this shape:
+## Restricted permissions
+
+The enforced route supports only `Read`, `Glob`, and `Grep` in `native-tools` and `native-allow`, `permission-mode: dontAsk`, and no MCP. For example:
 
 ```yaml
 ---
-name: claude-coding
+name: claude-review
 runner: claude
 runner-version: 2.1.325
 workspace-trust: existing
@@ -14,37 +16,24 @@ model: sonnet
 thinking: low
 auto-exit: true
 interactive: false
-native-tools: [Read, Glob, Grep, Edit, Write, Bash]
-permission-mode: manual
-native-allow: [Read, Glob, Grep, Edit, Write, Bash]
-native-deny: [Agent]
+native-tools: [Read, Glob, Grep]
+permission-mode: dontAsk
+native-allow: [Read, Glob, Grep]
+native-deny: [Edit, Write, Bash, Agent]
 ---
-Implement the assigned task and verify the result.
+Review the requested change and report findings.
 ```
 
-For a read-only follow-up, explicitly select another trusted profile with `native-tools: [Read, Glob, Grep]`, `permission-mode: dontAsk`, matching read grants and `native-deny: [Edit, Write, Bash, Agent]`. Resume with `subagent_resume` and the returned managed native session ID, not a Pi session path or arbitrary Claude UUID. Caller-owned records retain the UUID, task scope, actor and skill snapshots; the selected definition supplies the new instructions and permissions. `--system-prompt-snapshot off` ensures resumed instructions are rendered again.
+These are unattended jobs: permission prompts are disabled, not approved. The restricted route disables ambient settings sources and slash commands, suppresses hooks, memory and connector loading, and supplies strict empty MCP configuration. Trusted host skill content can be included in the instructions. CLI permissions are not an OS sandbox or proof against managed policy, built-in behavior or descendant processes.
 
-These are unattended print jobs, not interactive permission sessions: `--permission-prompts none` makes any operation needing an unanswered approval fail closed instead of waiting for a nonexistent SDK permission host. It never grants permission or accepts a trust decision. The native interactive trust prerequisite remains a human action; a blocked coding operation requires an explicit policy decision rather than an automatic retry with broader grants.
+## Harness permissions
 
-Only Read, Glob, Grep, Edit, Write and Bash are supported built-in selections in this slice. Explicit permission rules may also deny Agent or grant tools on declared MCP servers (for example `mcp__tasks__todo`). MCP uses the existing host-bound contract: current Node/HOME, captured literal task store, stable actor and declared supported actions. The host rejects assignment-force flags and unknown task actions before launch; the installed consumer also fixes assignment-force authority off. CLI permissions are cooperative controls, not an OS/path sandbox. Bash grants permit arbitrary shell work unless narrowed by the trusted definition.
+A separate one-shot profile can set `permission-policy: harness` and omit the enforced tool, permission and MCP fields. Claude then retains its configured native permissions, tools, MCP servers, plugins and hooks. The role body is guidance, not a write barrier. See [Delegation with harness permissions](../README.md#delegation-with-harness-permissions) for the 60-second deadline and result checks, which apply to this route.
 
-## Preflight and live checks
+## Trust and lifecycle
 
-Trusted native definitions use the owned Core route except on a selected local Rex API 31 server. Rex accepts only one-shot Claude jobs with `native-tools` and `native-allow` limited to `Read`, `Glob`, and `Grep`, `permission-mode: dontAsk`, and no MCP. Native resume, coding profiles, and Copilot are not routed through Rex. Like Core, Rex does not impose a job deadline. An explicit stop has a bounded observation budget; missing exit or capture evidence still prevents success. Neither host falls back to another one when its context cannot be verified.
+Both routes require saved Claude trust for the canonical working directory or its nearest verified Git repository root in the current HOME's `.claude.json`. Trust above a nested repository or worktree does not carry over. Alternate Claude configuration directories or persisted-trust overrides fail closed. The extension does not sign in, write trust entries or accept prompts.
 
-The host verifies the actual `claude --version` against `runner-version`, resolves the executable without installation, and requires `hasTrustDialogAccepted: true` for the canonical cwd or its nearest verified Git repository root in the current HOME's `.claude.json`. Repository-root reuse follows the bounded repository trust lookup observed in the installed 2.1.325 embedded source (`bS`/`M2o`/`SS`), deliberately supporting less than its general ancestor lookup. The adapter walks canonical directories to the nearest `.git` marker and checks `/usr/bin/git rev-parse --show-toplevel` with Git environment overrides removed and global/system config disabled. A nested repository or worktree requires its own trust; malformed markers, unsupported discovery, symlink escapes and trust above that boundary do not inherit approval. Non-repository directories still require exact cwd trust. Git absence or discovery failure blocks inherited trust. Alternate `CLAUDE_CONFIG_DIR` and persisted-trust override environments fail closed both during preparation and in the actual terminal before exec. The launch-time guard execs the existing command without adding a supervisor or changing entry PID ownership. HOME is pinned in the actual argv. No trust entry is written and no permission prompt is accepted. Trust-file and executable-version checks remain prepare-time observations, not locks against same-user changes before launch.
+Use `subagent_terminate` to request a hard stop. Rex block removal alone is not process exit evidence; missing exit or capture evidence prevents a successful completion. Native fork and managed native resume are not supported; `subagent_resume` is for Pi sessions only.
 
-Inspect readiness without starting login or updating software:
-
-```sh
-claude --version
-claude auth status
-```
-
-A real coding/resume check additionally requires an already trusted disposable workspace, authorized account, working Core host, and the explicitly declared task MCP launcher/package. Use the normal `subagent` launch with the staged coding profile, wait for captured output and proven closure, then `subagent_resume` with the read-only profile. Verify fixture changes after coding and unchanged bytes after review. Missing trust or task installation remains a live-validation prerequisite, not permission to bypass or install it.
-
-## Ambient controls and limits
-
-The actual 2.1.325 help and embedded CLI source were inspected. `--safe-mode` cannot be used: its customization gate also blocks explicit MCP configuration. Instead the job sends empty `--setting-sources`, `--disable-slash-commands`, explicit `disableAllHooks`/`autoMemoryEnabled`/`disableClaudeAiConnectors` settings, strict explicit MCP configuration, and environment controls disabling automatic updates, nonessential traffic, CLAUDE.md discovery, automatic memory and Claude.ai connector MCP loading. The connector environment control is explicit even if managed settings override the flag settings.
-
-Trusted host skill bodies are materialized in instructions; ambient slash skills are disabled. Managed/admin policy and built-in plugin behavior are not independently certified or removed. This is not a plugin, descendant-process, exclusive-memory or filesystem sandbox guarantee. Existing capture/known-entry/owned-Core closure evidence retains the same limits as Copilot jobs. No new lifecycle manager or streaming protocol is introduced.
+The [Rex integration fixture](../test/integration/rex-live.test.ts) covers both routes with a disposable Rex server and fake Claude executables. It does not verify live account authorization or a production sandbox.

@@ -2,6 +2,7 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { Type } from "@sinclair/typebox";
 import { appendFileSync, existsSync, readFileSync, watch } from "node:fs";
 import { join } from "node:path";
+import { councilEvidence } from "./rex-council-fixture.ts";
 
 export default function (pi) {
   const root = process.env.PI_CODING_AGENT_DIR!;
@@ -37,6 +38,14 @@ export default function (pi) {
         stream.push({ type: "toolcall_start", contentIndex: index, partial: result });
         stream.push({ type: "toolcall_end", contentIndex: index, toolCall: call, partial: result });
       };
+      const speak = (text: string) => {
+        result.content.push({ type: "text", text });
+        stream.push({ type: "text_start", contentIndex: 0, partial: result });
+        stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: result });
+        stream.push({ type: "text_end", contentIndex: 0, content: text, partial: result });
+      };
+      const lastRequest = context.messages.findLast(message => message.role === "user");
+      const request = typeof lastRequest?.content === "string" ? lastRequest.content : lastRequest?.content[0]?.text;
       queueMicrotask(async () => {
         try {
           stream.push({ type: "start", partial: result });
@@ -55,6 +64,29 @@ export default function (pi) {
               ["Delegated agy", "agy", "Return the delegation marker."],
               ["Delegated denied", "agy", "Run the denial fixture."],
             ].entries()) callTool("subagent", { name, agent: `rex-smoke-delegated-${runner}`, task, interactive: false }, index);
+          } else if (owner === "root" && prompt === "fixture query capabilities") {
+            callTool("subagent_capabilities", {});
+          } else if (owner === "root" && ["fixture run council", "fixture run council duplicate"].includes(prompt)) {
+            callTool("subagent_capabilities", {});
+          } else if (owner === "root" && last?.role === "toolResult" && last.toolName === "subagent_capabilities" &&
+              (request === "fixture run council" || request === "fixture run council duplicate")) {
+            const targets = ["rex-smoke-leaf", "rex-smoke-delegated-claude", request.endsWith("duplicate") ?
+              "rex-smoke-claude" : "rex-smoke-delegated-agy"].map(agent =>
+                last.details?.targets?.find(target => target.id === `agent:${agent}`));
+            if (targets.some(target => target?.status !== "preflight_required" || !target.providerRoute) ||
+                new Set(targets.map(target => target?.providerRoute)).size !== 3) {
+              record({ event: "council-blocked" });
+              speak("Council blocked: three distinct configured routes required.");
+            } else {
+              for (const [index, target] of targets.entries()) {
+                callTool("subagent", { ...target.dispatch, name: `Council ${target.runner}`, interactive: false,
+                  cwd: process.env.PI_TEST_COUNCIL_CWD, task: `Read the frozen council fixture at revision ${process.env.PI_TEST_COUNCIL_REVISION}.` }, index);
+              }
+            }
+          } else if (owner === "Council pi") {
+            speak(councilEvidence("pi:rex-smoke", prompt));
+          } else if (owner === "root" && prompt === "fixture run managed acp") {
+            callTool("subagent", { name: "Managed ACP", acpProfile: "managed-fixture", task: "Return one managed ACP marker." });
           } else if (owner === "root" && prompt === "fixture run delegated deadline") {
             // Fire only the expected job timer early, without a production timeout override.
             const timeout = AbortSignal.timeout;
@@ -103,11 +135,7 @@ export default function (pi) {
               // Install the watcher first so a release just after the check cannot be missed.
               check();
             });
-            const text = owner === "root" ? "parent ready" : `REX_RESULT_${owner}`;
-            result.content.push({ type: "text", text });
-            stream.push({ type: "text_start", contentIndex: 0, partial: result });
-            stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: result });
-            stream.push({ type: "text_end", contentIndex: 0, content: text, partial: result });
+            speak(owner === "root" ? "parent ready" : `REX_RESULT_${owner}`);
           }
           stream.push({ type: "done", reason: result.stopReason, message: result });
         } catch (error) {

@@ -5,8 +5,8 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { fakeRexControl } from "./rex-control-fixture.ts";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
-import { contractVersion, visibleHerdrCapabilities } from "pi-agent-execution";
 
 import {
   getLeafId,
@@ -18,23 +18,6 @@ import {
   seedSubagentSessionFile,
 } from "../pi-extension/subagents/session.ts";
 
-import {
-  shellEscape,
-  isCmuxAvailable,
-  isWezTermAvailable,
-  parseCmuxFocusedSnapshot,
-  parseCmuxFocusedSnapshotFromJson,
-  parseCmuxJson,
-  parseCmuxPaneRefForSurface,
-  parseCmuxPaneRefForSurfaceFromJson,
-  parseHerdrPaneId,
-  parseHerdrSocketResponse,
-  extractHerdrReadText,
-  canSplitZellijPane,
-  predictZellijSplitDirection,
-  selectZellijPlacement,
-  selectZellijStackPlacement,
-} from "../pi-extension/subagents/cmux.ts";
 import {
   advanceStatusState,
   capStatusLines,
@@ -118,7 +101,6 @@ function createMockExtensionApi() {
   const registeredHandlers = new Map<string, Array<any>>();
   const sentUserMessages: string[] = [];
   const sentMessages: Array<any> = [];
-  const emittedEvents: Array<{ channel: string; data: unknown }> = [];
   return {
     registeredTools,
     registeredCommands,
@@ -126,12 +108,9 @@ function createMockExtensionApi() {
     registeredHandlers,
     sentUserMessages,
     sentMessages,
-    emittedEvents,
     api: {
       events: {
-        emit(channel: string, data: unknown) {
-          emittedEvents.push({ channel, data });
-        },
+        emit() {},
         on() {
           return () => {};
         },
@@ -172,15 +151,6 @@ function restoreEnvVar(name: string, value: string | undefined) {
   process.env[name] = value;
 }
 
-function withMockedNow<T>(now: number, fn: () => T): T {
-  const originalNow = Date.now;
-  Date.now = () => now;
-  try {
-    return fn();
-  } finally {
-    Date.now = originalNow;
-  }
-}
 
 function writeAgentFile(
   agentsDir: string,
@@ -924,11 +894,6 @@ describe("status.ts", () => {
 describe("subagent discovery", () => {
   const testApi = (subagentsModule as any).__test__;
 
-  it("pins the supported shared execution contract and visible capability profile", () => {
-    assert.equal(contractVersion, 2);
-    assert.deepEqual(testApi.visibleHerdrCapabilities, visibleHerdrCapabilities);
-  });
-
   it("parses and resolves a golden visible launch through production seams", () => {
     const parsed = testApi.parseVisibleAgentDefinition(
       "/tmp/fallback-worker.md",
@@ -1455,14 +1420,23 @@ describe("subagent discovery", () => {
     });
   });
 });
-describe("semantic Herdr blocked lifecycle", () => {
+describe("owned Rex child lifecycle", () => {
+  let dir: string;
+  let rex: ReturnType<typeof fakeRexControl>;
+  before(() => { dir = createTestDir(); rex = fakeRexControl(dir); });
+  after(() => rmSync(dir, { recursive: true, force: true }));
+
   function makeRunning(overrides: Record<string, unknown> = {}) {
     const startTime = Date.now();
+    const id = String(overrides.id ?? "child-1");
+    const surface = `block:${id}`;
     return {
-      id: "child-1",
+      id,
       name: "Worker",
       task: "do work",
-      surface: "pane-1",
+      surface,
+      rexHost: rex.host(surface),
+      rexProcess: { block: surface, wrapperStartFile: join(dir, `${id}.wrapper-start.json`) },
       startTime,
       sessionFile: "/tmp/child-1.jsonl",
       interactive: false,
@@ -1471,140 +1445,16 @@ describe("semantic Herdr blocked lifecycle", () => {
     };
   }
 
-  it("emits one balanced pair for a successfully completed child", async () => {
-    const runtime = createMockExtensionApi();
-    (subagentsModule as any).default(runtime.api);
+  it("releases parallel children independently and at most once", () => {
     const testApi = (subagentsModule as any).__test__;
-    const running = makeRunning();
-
-    testApi.registerRunningSubagent(runtime.api, running);
-    testApi.releaseRunningSubagent(running.id);
-
-    assert.deepEqual(runtime.emittedEvents, [
-      {
-        channel: "herdr:blocked",
-        data: { active: true, label: "waiting on subagent" },
-      },
-      {
-        channel: "herdr:blocked",
-        data: { active: false },
-      },
-    ]);
+    for (const id of ["child-1", "child-2"]) testApi.registerRunningSubagent(makeRunning({ id }));
+    assert.equal(testApi.releaseRunningSubagent("child-1"), true);
+    assert.equal(testApi.releaseRunningSubagent("child-1"), false);
+    assert.equal(testApi.runningSubagents.has("child-2"), true);
+    assert.equal(testApi.releaseRunningSubagent("child-2"), true);
   });
 
-  it("keeps parallel children blocked with one event pair per run", () => {
-    const runtime = createMockExtensionApi();
-    (subagentsModule as any).default(runtime.api);
-    const testApi = (subagentsModule as any).__test__;
-    const first = makeRunning({ id: "child-1" });
-    const second = makeRunning({ id: "child-2" });
-
-    testApi.registerRunningSubagent(runtime.api, first);
-    testApi.registerRunningSubagent(runtime.api, second);
-    testApi.releaseRunningSubagent(first.id);
-    testApi.releaseRunningSubagent(second.id);
-
-    assert.deepEqual(runtime.emittedEvents, [
-      {
-        channel: "herdr:blocked",
-        data: { active: true, label: "waiting on subagent" },
-      },
-      {
-        channel: "herdr:blocked",
-        data: { active: true, label: "waiting on subagent" },
-      },
-      {
-        channel: "herdr:blocked",
-        data: { active: false },
-      },
-      {
-        channel: "herdr:blocked",
-        data: { active: false },
-      },
-    ]);
-  });
-
-  it("uses the same event contract for resumed and native runs", () => {
-    const runtime = createMockExtensionApi();
-    (subagentsModule as any).default(runtime.api);
-    const testApi = (subagentsModule as any).__test__;
-    const resumed = makeRunning({ id: "resumed", task: "resumed session" });
-    const claude = makeRunning({ id: "claude", nativeJob: { nativeReference: { runner: "claude" } } });
-
-    testApi.registerRunningSubagent(runtime.api, resumed);
-    testApi.releaseRunningSubagent(resumed.id);
-    testApi.registerRunningSubagent(runtime.api, claude);
-    testApi.releaseRunningSubagent(claude.id);
-
-    assert.deepEqual(runtime.emittedEvents, [
-      {
-        channel: "herdr:blocked",
-        data: { active: true, label: "waiting on subagent" },
-      },
-      {
-        channel: "herdr:blocked",
-        data: { active: false },
-      },
-      {
-        channel: "herdr:blocked",
-        data: { active: true, label: "waiting on subagent" },
-      },
-      {
-        channel: "herdr:blocked",
-        data: { active: false },
-      },
-    ]);
-  });
-
-  it("releases at most once when cleanup paths race", () => {
-    const runtime = createMockExtensionApi();
-    (subagentsModule as any).default(runtime.api);
-    const testApi = (subagentsModule as any).__test__;
-    const running = makeRunning();
-
-    testApi.registerRunningSubagent(runtime.api, running);
-    assert.equal(testApi.releaseRunningSubagent(running.id), true);
-    assert.equal(testApi.releaseRunningSubagent(running.id), false);
-
-    assert.deepEqual(runtime.emittedEvents, [
-      {
-        channel: "herdr:blocked",
-        data: { active: true, label: "waiting on subagent" },
-      },
-      {
-        channel: "herdr:blocked",
-        data: { active: false },
-      },
-    ]);
-  });
-
-  it("does not let a throwing event listener break registration or cleanup", () => {
-    const runtime = createMockExtensionApi();
-    const attempts: Array<{ channel: string; data: unknown }> = [];
-    runtime.api.events.emit = (channel: string, data: unknown) => {
-      attempts.push({ channel, data });
-      throw new Error("listener failed");
-    };
-    (subagentsModule as any).default(runtime.api);
-    const testApi = (subagentsModule as any).__test__;
-    const running = makeRunning();
-
-    assert.doesNotThrow(() => testApi.registerRunningSubagent(runtime.api, running));
-    assert.doesNotThrow(() => testApi.releaseRunningSubagent(running.id));
-    assert.deepEqual(attempts, [
-      {
-        channel: "herdr:blocked",
-        data: { active: true, label: "waiting on subagent" },
-      },
-      {
-        channel: "herdr:blocked",
-        data: { active: false },
-      },
-    ]);
-  });
-
-
-  it("releases the blocked event only after correlated Pi process completion", async () => {
+  it("releases ownership only after correlated Pi process completion", async () => {
     const dir = createTestDir();
     const runtime = createMockExtensionApi();
     (subagentsModule as any).default(runtime.api);
@@ -1617,54 +1467,23 @@ describe("semantic Herdr blocked lifecycle", () => {
     recorder.record({ kind: "agent-settled" });
     const running = makeRunning({ id: "pi-done", runId: "pi-done", sessionFile, piSessionRef: sessionFile, transcriptStartLine: 0,
       childSnapshotFile: paths.childSnapshot, wrapperExitFile: paths.wrapperExit, completionState: createVisibleCompletionState("pi-done") });
-    let closes = 0;
+    const closes = () => rex.commands().filter(cmd => cmd[0] === "block" && cmd.at(-1) === running.surface).length;
     try {
-      testApi.registerRunningSubagent(runtime.api, running);
-      const watcher = testApi.watchSubagent(running, new AbortController().signal, { async closeSurface() { closes++; }, visibleInterval: 1 });
+      testApi.registerRunningSubagent(running);
+      const watcher = testApi.watchSubagent(running, new AbortController().signal, { visibleInterval: 1 });
       await new Promise(resolve => setTimeout(resolve, 10));
-      assert.equal(closes, 0, "assistant completion is not process exit");
-      assert.equal(runtime.emittedEvents.length, 1);
+      assert.equal(closes(), 0, "assistant completion is not process exit");
+      assert.equal(testApi.runningSubagents.has("pi-done"), true);
       writeFileSync(paths.wrapperExit, JSON.stringify({ version: 1, runId: "pi-done", sourceId: "wrapper:pi-done", sequence: 1, observedAt: new Date().toISOString(), exit: { kind: "shell", shellStatus: 0 } }));
       const result = await watcher;
       assert.equal(result.exitCode, 0);
       assert.equal(result.summary, "done");
-      assert.equal(closes, 1);
-      assert.deepEqual(runtime.emittedEvents.map(event => event.data.active), [true, false]);
+      assert.equal(closes(), 1);
       assert.equal(testApi.runningSubagents.has("pi-done"), false);
     } finally {
       testApi.releaseRunningSubagent("pi-done");
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it("hard termination keeps Pi registration until process exit is proven", async () => {
-    const runtime = createMockExtensionApi();
-    (subagentsModule as any).default(runtime.api);
-    const testApi = (subagentsModule as any).__test__;
-    const running = makeRunning({ abortController: new AbortController() });
-    testApi.registerRunningSubagent(runtime.api, running);
-
-    testApi.handleSubagentInterrupt({ id: running.id }, () => {});
-    assert.deepEqual(runtime.emittedEvents, [
-      {
-        channel: "herdr:blocked",
-        data: { active: true, label: "waiting on subagent" },
-      },
-    ]);
-
-    await testApi.handleSubagentTerminate(
-      { id: running.id },
-      async () => {},
-      () => "last output",
-    );
-
-    assert.deepEqual(runtime.emittedEvents, [
-      {
-        channel: "herdr:blocked",
-        data: { active: true, label: "waiting on subagent" },
-      },
-    ]);
-    assert.equal(testApi.runningSubagents.has(running.id), true);
   });
 
   it("records termination before pane close and reports a racing shell-zero exit as terminated", async () => {
@@ -1685,15 +1504,10 @@ describe("semantic Herdr blocked lifecycle", () => {
     mkdirSync(dirname(paths.wrapperExit), { recursive: true });
     const running = makeRunning({ id: "race", runId: "race", sessionFile, piSessionRef: sessionFile, transcriptStartLine: 0,
       childSnapshotFile: paths.childSnapshot, wrapperExitFile: paths.wrapperExit, completionState: createVisibleCompletionState("race") });
-    testApi.registerRunningSubagent(runtime.api, running);
-    let acceptClose!: () => void;
-    const closePending = new Promise<void>((resolve) => { acceptClose = resolve; });
-    let watcherCloses = 0;
-    const watcher = testApi.watchSubagent(running, new AbortController().signal, { async closeSurface() { watcherCloses++; }, visibleInterval: 1 });
-    const termination = testApi.handleSubagentTerminate({ id: "race" }, async () => {
-      assert.equal(running.completionState.core.control.status, "terminate-requested");
-      return closePending;
-    }, () => "");
+    testApi.registerRunningSubagent(running);
+    const watcher = testApi.watchSubagent(running, new AbortController().signal, { visibleInterval: 1 });
+    const termination = testApi.handleSubagentTerminate({ id: "race" });
+    assert.equal(running.completionState.core.control.status, "terminate-requested");
     writeFileSync(paths.wrapperExit, JSON.stringify({ version: 1, runId: "race", sourceId: "wrapper:race", sequence: 1, observedAt: new Date().toISOString(), exit: { kind: "shell", shellStatus: 0 } }));
     const result = await watcher;
     assert.equal(result.exitCode, 1);
@@ -1709,41 +1523,12 @@ describe("semantic Herdr blocked lifecycle", () => {
     assert.match(presentation, /Diagnostic: Operation aborted/);
     assert.doesNotMatch(presentation, /provider\/agent error|auto-retry exhausted/);
     assert.equal(testApi.runningSubagents.has("race"), false);
-    assert.equal(watcherCloses, 0);
-    acceptClose();
     await termination;
+    assert.equal(rex.commands().filter(cmd => cmd[0] === "block" && cmd.at(-1) === running.surface).length, 1);
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("releases registration when an accepted termination PID disappears later without a wrapper", async () => {
-    const dir = createTestDir();
-    const runtime = createMockExtensionApi();
-    (subagentsModule as any).default(runtime.api);
-    runtime.registeredHandlers.get("session_start")![0]({}, { ui: {}, hasUI: false, sessionManager: { getBranch: () => [], getSessionId: () => 'fixture' } });
-    const testApi = (subagentsModule as any).__test__;
-    const paths = buildVisibleCompletionPaths(dir, "late-gone");
-    const sessionFile = join(dir, "late-gone.jsonl");
-    writeFileSync(sessionFile, `${JSON.stringify({ type: "session" })}\n`);
-    const recorder = createChildCompletionRecorder({ runId: "late-gone", childPid: process.pid, sessionFile, snapshotFile: paths.childSnapshot });
-    recorder.record({ kind: "progress", estimated: false });
-    const running = makeRunning({ id: "late-gone", runId: "late-gone", sessionFile, piSessionRef: sessionFile, transcriptStartLine: 0,
-      childSnapshotFile: paths.childSnapshot, wrapperExitFile: paths.wrapperExit, completionState: createVisibleCompletionState("late-gone") });
-    testApi.registerRunningSubagent(runtime.api, running);
-    let probes = 0;
-    const watcher = testApi.watchSubagent(running, new AbortController().signal, {
-      async closeSurface() {}, visibleInterval: 1,
-      processProbe() { if (++probes < 3) return; throw Object.assign(new Error("gone"), { code: "ESRCH" }); },
-    });
-    const request = await testApi.handleSubagentTerminate({ id: "late-gone" }, async () => {}, () => "");
-    assert.equal(request.details.status, "termination_requested_unconfirmed");
-    const result = await watcher;
-    assert.equal(result.exitCode, 1);
-    assert.equal(probes, 3);
-    assert.equal(testApi.runningSubagents.has("late-gone"), false);
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  it("physically closes and releases on explicit parent cancellation without fabricating exit", async () => {
+  it("closes on explicit parent cancellation without fabricating exit", async () => {
     const dir = createTestDir();
     const runtime = createMockExtensionApi();
     (subagentsModule as any).default(runtime.api);
@@ -1756,12 +1541,11 @@ describe("semantic Herdr blocked lifecycle", () => {
     const controller = new AbortController();
     const running = makeRunning({ id: "cancel", runId: "cancel", sessionFile, transcriptStartLine: 0,
       childSnapshotFile: paths.childSnapshot, wrapperExitFile: paths.wrapperExit, completionState, abortController: controller });
-    testApi.registerRunningSubagent(runtime.api, running);
-    const closed: string[] = [];
-    const watcher = testApi.watchSubagent(running, controller.signal, { async closeSurface(surface: string) { closed.push(surface); }, visibleInterval: 1 });
+    testApi.registerRunningSubagent(running);
+    const watcher = testApi.watchSubagent(running, controller.signal, { visibleInterval: 1 });
     controller.abort("session_shutdown:reload");
     const result = await watcher;
-    assert.deepEqual(closed, ["pane-1"]);
+    assert.ok(rex.commands().some(cmd => cmd[0] === "block" && cmd.at(-1) === running.surface));
     assert.equal(result.error, "cancelled");
     const presentation = testApi.resolveResultPresentation(
       { ...result, errorMessage: "Operation aborted" },
@@ -1771,7 +1555,8 @@ describe("semantic Herdr blocked lifecycle", () => {
     assert.match(presentation, /Diagnostic: Operation aborted/);
     assert.doesNotMatch(presentation, /provider\/agent error|auto-retry exhausted/);
     assert.equal(completionState.core.process.status, "not-started");
-    assert.equal(testApi.runningSubagents.has("cancel"), false);
+    assert.equal(testApi.runningSubagents.has("cancel"), true, "close alone does not prove process exit");
+    testApi.releaseRunningSubagent("cancel");
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -1793,18 +1578,15 @@ describe("semantic Herdr blocked lifecycle", () => {
         observedAt: new Date().toISOString(), exit: { kind: "shell", shellStatus: 0 } }));
       const running = makeRunning({ id, runId: id, sessionFile, piSessionRef: sessionFile, transcriptStartLine: 0,
         childSnapshotFile: paths.childSnapshot, wrapperExitFile: paths.wrapperExit, completionState: createVisibleCompletionState(id) });
-      testApi.registerRunningSubagent(runtime.api, running);
-      let closes = 0;
+      testApi.registerRunningSubagent(running);
       try {
-        const result = await testApi.watchSubagent(running, new AbortController().signal, {
-          async closeSurface() { closes++; }, readScreen() { throw new Error("screen recovery must not run"); }, visibleInterval: 1,
-        });
+        const result = await testApi.watchSubagent(running, new AbortController().signal, { visibleInterval: 1 });
         assert.equal(result.summary, "Subagent error: Subagent transcript could not be read or parsed; findings are unavailable.");
         assert.equal(result.errorMessage, "Subagent transcript could not be read or parsed; findings are unavailable.");
         assert.equal(result.exitCode, 0);
         assert.equal(result.sessionFile, sessionFile);
         assert.doesNotMatch(result.summary, /SYNTHETIC_PRIVATE_MARKER|exited without new output/);
-        assert.equal(closes, 1);
+        assert.ok(rex.commands().some(cmd => cmd[0] === "block" && cmd.at(-1) === running.surface));
         assert.equal(testApi.runningSubagents.has(id), false);
       } finally {
         testApi.releaseRunningSubagent(id);
@@ -1836,7 +1618,7 @@ describe("semantic Herdr blocked lifecycle", () => {
         agent: "worker",
       });
       assert.equal(result.details.error, "self-spawn blocked");
-      assert.deepEqual(runtime.emittedEvents, []);
+      assert.equal((subagentsModule as any).__test__.runningSubagents.size, 0);
     } finally {
       restoreEnvVar("PI_DENY_TOOLS", previousDenyTools);
       restoreEnvVar("PI_SUBAGENT_AGENT", previousAgent);
@@ -1958,78 +1740,6 @@ describe("subagent-done.ts", () => {
   });
 });
 
-describe("parseHerdrPaneId", () => {
-  it("extracts pane_id from a herdr pane split success envelope", () => {
-    const out =
-      '{"id":"cli:pane:split","result":{"pane":{"agent_status":"unknown","cwd":"/x","focused":false,"pane_id":"w1:p2","revision":0,"tab_id":"w1:t1","terminal_id":"term_x","workspace_id":"w1"},"type":"pane_info"}}';
-    assert.equal(parseHerdrPaneId(out), "w1:p2");
-  });
-  it("tolerates trailing whitespace/newlines", () => {
-    const out = '{"id":"cli:pane:split","result":{"pane":{"pane_id":"w2:p5"},"type":"pane_info"}}\n';
-    assert.equal(parseHerdrPaneId(out), "w2:p5");
-  });
-  it("throws on an error envelope with the herdr message", () => {
-    const out = '{"error":{"code":"pane_not_found","message":"pane w9:p9 not found"},"id":"cli:request"}';
-    assert.throws(() => parseHerdrPaneId(out), /herdr pane split failed: pane w9:p9 not found/);
-  });
-  it("accepts a bare pane id (forward-compat) but rejects other non-JSON", () => {
-    assert.equal(parseHerdrPaneId("w1:p2\n"), "w1:p2");
-    assert.equal(parseHerdrPaneId("not a pane id"), null);
-    assert.equal(parseHerdrPaneId(""), null);
-  });
-  it("returns null when the envelope lacks result.pane.pane_id", () => {
-    assert.equal(parseHerdrPaneId('{"id":"x","result":{"type":"pane_info"}}'), null);
-  });
-});
-
-describe("parseHerdrSocketResponse", () => {
-  it("returns the result payload from a JSON-RPC success envelope", () => {
-    const raw = '{"id":"p1","result":{"type":"ok"}}\n';
-    assert.deepEqual(parseHerdrSocketResponse("pane.close", raw), { type: "ok" });
-  });
-  it("extracts pane_info result for split/rename", () => {
-    const raw =
-      '{"id":"p1","result":{"type":"pane_info","pane":{"pane_id":"w2:p5"}}}';
-    assert.deepEqual(parseHerdrSocketResponse("pane.split", raw), {
-      type: "pane_info",
-      pane: { pane_id: "w2:p5" },
-    });
-  });
-  it("picks the response line when stray lines precede it", () => {
-    const raw = 'not json\n{"event":"noise"}\n{"id":"p1","result":{"type":"ok"}}\n';
-    assert.deepEqual(parseHerdrSocketResponse("pane.send_text", raw), { type: "ok" });
-  });
-  it("throws on a JSON-RPC error envelope with the herdr message", () => {
-    const raw =
-      '{"id":"","error":{"code":"invalid_request","message":"missing field `source`"}}';
-    assert.throws(
-      () => parseHerdrSocketResponse("pane.read", raw),
-      /herdr pane\.read failed: missing field `source`/,
-    );
-  });
-  it("throws when no JSON-RPC response line is present", () => {
-    assert.throws(
-      () => parseHerdrSocketResponse("pane.list", "garbage output\n"),
-      /herdr pane\.list returned no JSON-RPC response/,
-    );
-  });
-});
-
-describe("extractHerdrReadText", () => {
-  it("extracts terminal text from a pane_read result", () => {
-    const result = {
-      type: "pane_read",
-      read: { pane_id: "w2:p5", source: "visible", format: "text", text: "line1\nline2\n" },
-    };
-    assert.equal(extractHerdrReadText(result), "line1\nline2\n");
-  });
-  it("throws when the result lacks read.text", () => {
-    assert.throws(
-      () => extractHerdrReadText({ type: "pane_read", read: {} }),
-      /herdr pane\.read returned unexpected shape/,
-    );
-  });
-});
 describe("commands", () => {
   it("/iterate always emits a full-context fork tool call", () => {
     const { api, registeredCommands, sentUserMessages } = createMockExtensionApi();
@@ -2446,209 +2156,51 @@ describe("subagent interruption", () => {
     }
   });
 
-  it("returns an explicit error when Escape delivery fails", () => {
+  it("targets only the owned Rex block, refreshes activity, and keeps Pi registered on Escape", async () => {
     const testApi = (subagentsModule as any).__test__;
-    let aborted = false;
-    const running = makeRunning({
-      abortController: {
-        abort() {
-          aborted = true;
-        },
-      },
-    });
-
-    const result = testApi.requestSubagentInterrupt(running, () => {
-      throw new Error("mux write failed");
-    });
-
-    assert.match(result.error, /Failed to send Escape/);
-    assert.equal(aborted, false);
-    assert.equal("interruptRequested" in running, false);
-  });
-
-  it("leaves status unchanged when Escape delivery fails in the tool path", () => {
-    const testApi = (subagentsModule as any).__test__;
-    const runningMap = testApi.runningSubagents as Map<string, any>;
-    runningMap.clear();
-
-    const activeState = observeStatus(
-      createStatusState({ source: "pi", startTimeMs: 0 }),
-      {
-        snapshot: "present",
-        updatedAt: 5_000,
-        sequence: 1,
-        phase: "active",
-        active: true,
-        activeScope: "tool",
-        activeSince: 5_000,
-        activityLabel: "bash",
-      },
-      5_000,
-    );
-
+    const dir = createTestDir();
+    const rex = fakeRexControl(dir);
+    const surface = "block:escape-fixture";
+    const activityFile = getSubagentActivityFile(dir, "a1");
+    mkdirSync(dirname(activityFile), { recursive: true });
+    const now = Date.now();
+    writeFileSync(activityFile, JSON.stringify({
+      version: 1, runningChildId: "a1", createdAt: now, updatedAt: now, sequence: 7,
+      latestEvent: "tool_execution_start", phase: "active", agentActive: true, turnActive: true,
+      providerActive: false, toolActive: true, activeScope: "tool", activeSince: now, toolName: "bash",
+    }));
+    const controller = new AbortController();
+    const running = makeRunning({ activityFile, surface, rexHost: rex.host(surface), abortController: controller });
     try {
-      runningMap.set("a1", makeRunning({ statusState: activeState }));
-
-      const result = withMockedNow(20_000, () => testApi.handleSubagentInterrupt({ name: "Worker" }, () => {
-        throw new Error("mux write failed");
-      }));
-
-      assert.match(result.content[0].text, /Failed to send Escape/);
-      assert.equal(classifyStatus(runningMap.get("a1").statusState, 20_000).kind, "active");
-    } finally {
-      runningMap.clear();
-    }
-  });
-
-  it("sends Escape without aborting or mutating running state", () => {
-    const testApi = (subagentsModule as any).__test__;
-    let aborted = false;
-    let sentSurface = "";
-    const running = makeRunning({
-      abortController: {
-        abort() {
-          aborted = true;
-        },
-      },
-    });
-
-    const result = testApi.requestSubagentInterrupt(running, (surface: string) => {
-      sentSurface = surface;
-    });
-
-    assert.deepEqual(result, { ok: true });
-    assert.equal(sentSurface, "pane-1");
-    assert.equal(aborted, false);
-    assert.equal("interruptRequested" in running, false);
-  });
-
-  it("refreshes the latest activity snapshot before forcing local interrupt waiting", () => {
-    const testApi = (subagentsModule as any).__test__;
-    const runningMap = testApi.runningSubagents as Map<string, any>;
-    let sentSurface = "";
-    runningMap.clear();
-
-    withTempDir((dir) => {
-      mkdirSync(join(dir, "subagent-activity"), { recursive: true });
-      const activityFile = getSubagentActivityFile(dir, "a1");
-      const activity = {
-        version: 1,
-        runningChildId: "a1",
-        createdAt: 1_000,
-        updatedAt: 19_000,
-        sequence: 7,
-        latestEvent: "tool_execution_start",
-        phase: "active",
-        agentActive: true,
-        turnActive: true,
-        providerActive: false,
-        toolActive: true,
-        activeScope: "tool",
-        activeSince: 19_000,
-        toolName: "bash",
-      };
-      writeFileSync(activityFile, `${JSON.stringify(activity)}\n`);
-
-      try {
-        runningMap.set("a1", makeRunning({
-          activityFile,
-          statusState: createStatusState({ source: "pi", startTimeMs: 0 }),
-        }));
-
-        withMockedNow(20_000, () => testApi.handleSubagentInterrupt({ name: "Worker" }, (surface: string) => {
-          sentSurface = surface;
-        }));
-
-        assert.equal(sentSurface, "pane-1");
-        const state = runningMap.get("a1").statusState;
-        const snapshot = classifyStatus(state, 20_000);
-        assert.equal(snapshot.kind, "waiting");
-        assert.equal(snapshot.activityLabel, "interrupted");
-        assert.equal(state.lastActivityAtMs, 20_000);
-        assert.equal(state.lastActivitySequence, 7);
-        assert.equal(state.localOverrideSequence, 7);
-      } finally {
-        runningMap.clear();
+      testApi.registerRunningSubagent(running);
+      for (const interruptCount of [1, 2]) {
+        const result = await testApi.handleSubagentInterrupt({ name: "Worker" });
+        assert.equal(result.details.status, "interrupt_requested");
+        assert.equal(result.details.interruptCount, interruptCount);
       }
-    });
-  });
-
-  it("acknowledges Pi-backed interrupt requests and forces local status waiting", () => {
-    const testApi = (subagentsModule as any).__test__;
-    const runningMap = testApi.runningSubagents as Map<string, any>;
-    let sentSurface = "";
-    runningMap.clear();
-
-    const activeState = observeStatus(
-      createStatusState({ source: "pi", startTimeMs: 0 }),
-      {
-        snapshot: "present",
-        updatedAt: 5_000,
-        sequence: 1,
-        phase: "active",
-        active: true,
-        activeScope: "tool",
-        activeSince: 5_000,
-        activityLabel: "bash",
-      },
-      5_000,
-    );
-
-    try {
-      runningMap.set("a1", makeRunning({ statusState: activeState }));
-
-      const result = withMockedNow(20_000, () => testApi.handleSubagentInterrupt({ name: "Worker" }, (surface: string) => {
-        sentSurface = surface;
-      }));
-
-      assert.equal(sentSurface, "pane-1");
-      assert.match(result.content[0].text, /process remains alive and registered/);
-      assert.match(result.content[0].text, /subagent_terminate/);
-      assert.deepEqual(result.details, {
-        id: "a1",
-        name: "Worker",
-        status: "interrupt_requested",
-        interruptCount: 1,
-        surface: "pane-1",
-        sessionFile: "worker.jsonl",
-      });
-      const snapshot = classifyStatus(runningMap.get("a1").statusState, 20_000);
+      assert.deepEqual(rex.commands(), Array(2).fill(["send-key", "-s", "session:fixture", "-b", surface, "escape"]));
+      const snapshot = classifyStatus(running.statusState, Date.now());
       assert.equal(snapshot.kind, "waiting");
       assert.equal(snapshot.activityLabel, "interrupted");
-      assert.equal(runningMap.has("a1"), true);
+      assert.equal(running.statusState.localOverrideSequence, 7);
+      assert.equal(controller.signal.aborted, false);
+      assert.equal(testApi.runningSubagents.has(running.id), true);
+
+      rex.fail("send-key -s");
+      const priorStatus = running.statusState;
+      const failed = await testApi.handleSubagentInterrupt({ id: running.id });
+      assert.match(failed.details.error, /Rex Escape failed/);
+      assert.equal(running.statusState, priorStatus);
+      assert.equal(running.interruptCount, 2);
     } finally {
-      runningMap.clear();
-    }
-  });
-
-  it("sends Escape again for repeated interrupt requests", () => {
-    const testApi = (subagentsModule as any).__test__;
-    const runningMap = testApi.runningSubagents as Map<string, any>;
-    const surfaces: string[] = [];
-    runningMap.clear();
-
-    try {
-      runningMap.set("a1", makeRunning());
-
-      testApi.handleSubagentInterrupt({ name: "Worker" }, (surface: string) => {
-        surfaces.push(surface);
-      });
-      testApi.handleSubagentInterrupt({ name: "Worker" }, (surface: string) => {
-        surfaces.push(surface);
-      });
-
-      assert.deepEqual(surfaces, ["pane-1", "pane-1"]);
-      assert.equal(runningMap.get("a1").interruptCount, 2);
-      assert.equal(runningMap.has("a1"), true);
-    } finally {
-      runningMap.clear();
+      testApi.releaseRunningSubagent(running.id);
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("refuses to hard-terminate a spawning-capable child with live or unknown direct ownership", async () => {
     const testApi = (subagentsModule as any).__test__;
     const runningMap = testApi.runningSubagents as Map<string, any>;
-    let closes = 0;
     runningMap.clear();
 
     const dir = createTestDir();
@@ -2674,113 +2226,55 @@ describe("subagent interruption", () => {
         ["unknown", undefined, /ownership is not yet known/],
       ] as const) {
         runningMap.set(id, makeRunning({ id, canSpawnDirectChildren: true, activityFile: activityPath }));
-        const result = await testApi.handleSubagentTerminate(
-          { id },
-          async () => { closes++; },
-          () => "",
-        );
+        const result = await testApi.handleSubagentTerminate({ id });
         assert.equal(result.details.error, "owned-subagents-active");
         assert.match(result.content[0].text, expected);
         assert.equal(runningMap.has(id), true);
         runningMap.delete(id);
       }
-      assert.equal(closes, 0);
+
     } finally {
       runningMap.clear();
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("accepts pane close but retains a Pi run while owned process exit is unconfirmed", async () => {
+  it("retains a Pi run for both confirmed block closure without exit and a failed close", async () => {
     const testApi = (subagentsModule as any).__test__;
-    const runningMap = testApi.runningSubagents as Map<string, any>;
-    let closedSurface = "";
-    let abortReason: unknown;
-    runningMap.clear();
-
+    const dir = createTestDir();
+    const rex = fakeRexControl(dir);
+    const controller = new AbortController();
     try {
-      runningMap.set("a1", makeRunning({
-        runId: "a1",
-        completionState: createVisibleCompletionState("a1"),
-        childSnapshotFile: join(tmpdir(), "missing-child-snapshot"),
-        wrapperExitFile: join(tmpdir(), "missing-wrapper-exit"),
-        canSpawnDirectChildren: false,
-        abortController: {
-          abort(reason: unknown) { abortReason = reason; },
-        },
-      }));
-
-      const result = await testApi.handleSubagentTerminate(
-        { name: "Worker" },
-        async (surface: string) => {
-          closedSurface = surface;
-        },
-        () => "last child output",
-      );
-
-      assert.equal(closedSurface, "pane-1");
-      assert.equal(abortReason, undefined);
-      assert.equal(runningMap.has("a1"), true);
-      assert.match(result.content[0].text, /process exit is unconfirmed/);
-      assert.equal(result.details.status, "termination_requested_unconfirmed");
+      for (const id of ["missing-exit", "failed-close"]) {
+        const surface = `block:${id}`;
+        const paths = buildVisibleCompletionPaths(dir, id);
+        const running = makeRunning({ id, surface, rexHost: rex.host(surface), runId: id,
+          completionState: createVisibleCompletionState(id), childSnapshotFile: paths.childSnapshot,
+          wrapperExitFile: paths.wrapperExit, abortController: controller });
+        if (id === "failed-close") rex.fail("block close");
+        testApi.registerRunningSubagent(running);
+        const result = await testApi.handleSubagentTerminate({ id });
+        assert.ok(rex.commands().some(cmd => cmd[0] === "block" && cmd.at(-1) === surface));
+        assert.equal(controller.signal.aborted, false);
+        assert.equal(testApi.runningSubagents.has(id), true);
+        if (id === "failed-close") assert.match(result.content[0].text, /Failed to terminate/);
+        else assert.equal(result.details.status, "termination_requested_unconfirmed");
+      }
     } finally {
-      runningMap.clear();
+      for (const id of ["missing-exit", "failed-close"]) testApi.releaseRunningSubagent(id);
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("keeps the watcher registered when hard termination cannot close the pane", async () => {
+  it("rejects Claude-backed interrupt requests before delivery", async () => {
     const testApi = (subagentsModule as any).__test__;
-    const runningMap = testApi.runningSubagents as Map<string, any>;
-    let aborted = false;
-    runningMap.clear();
-
+    const running = makeRunning({ nativeJob: { nativeReference: { runner: "claude" } } });
     try {
-      runningMap.set("a1", makeRunning({
-        abortController: {
-          abort() {
-            aborted = true;
-          },
-        },
-      }));
-
-      const result = await testApi.handleSubagentTerminate(
-        { id: "a1" },
-        async () => {
-          throw new Error("pane close failed");
-        },
-        () => "last child output",
-      );
-
-      assert.match(result.content[0].text, /Failed to terminate/);
-      assert.equal(aborted, false);
-      assert.equal(runningMap.has("a1"), true);
+      testApi.registerRunningSubagent(running);
+      const result = await testApi.handleSubagentInterrupt({ id: running.id });
+      assert.equal(result.details.error, "claude interrupt unsupported");
     } finally {
-      runningMap.clear();
-    }
-  });
-
-  it("rejects Claude-backed interrupt requests before delivery", () => {
-    const testApi = (subagentsModule as any).__test__;
-    const runningMap = testApi.runningSubagents as Map<string, any>;
-    let delivered = false;
-    runningMap.clear();
-
-    try {
-      runningMap.set("a1", makeRunning({ nativeJob: { nativeReference: { runner: "claude" } } }));
-
-      const result = testApi.handleSubagentInterrupt({ name: "Worker" }, () => {
-        delivered = true;
-      });
-
-      assert.equal(delivered, false);
-      assert.match(result.content[0].text, /currently supported only for Pi-backed subagents/i);
-      assert.deepEqual(result.details, {
-        error: "claude interrupt unsupported",
-        id: "a1",
-        name: "Worker",
-      });
-    } finally {
-      runningMap.clear();
+      testApi.releaseRunningSubagent(running.id);
     }
   });
 
@@ -2962,37 +2456,6 @@ describe("subagent status renderer", () => {
   });
 });
 
-describe("subagent startup delay", () => {
-  it("defaults to 500ms when no env var is set", () => {
-    const testApi = (subagentsModule as any).__test__;
-    assert.ok(testApi, "expected subagents test helpers to be exported");
-    assert.equal(typeof testApi.getShellReadyDelayMs, "function");
-
-    const original = process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS;
-    delete process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS;
-    try {
-      assert.equal(testApi.getShellReadyDelayMs(), 500);
-    } finally {
-      if (original == null) delete process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS;
-      else process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS = original;
-    }
-  });
-
-  it("uses PI_SUBAGENT_SHELL_READY_DELAY_MS when it is set", () => {
-    const testApi = (subagentsModule as any).__test__;
-    assert.ok(testApi, "expected subagents test helpers to be exported");
-    assert.equal(typeof testApi.getShellReadyDelayMs, "function");
-
-    const original = process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS;
-    process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS = "2500";
-    try {
-      assert.equal(testApi.getShellReadyDelayMs(), 2500);
-    } finally {
-      if (original == null) delete process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS;
-      else process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS = original;
-    }
-  });
-});
 describe("subagents widget rendering", () => {
   it("keeps every rendered line within a very narrow width", () => {
     const testApi = (subagentsModule as any).__test__;
@@ -3077,297 +2540,5 @@ describe("subagents widget rendering", () => {
         );
       }
     }
-  });
-});
-
-describe("cmux.ts", () => {
-  describe("shellEscape", () => {
-    it("wraps in single quotes", () => {
-      assert.equal(shellEscape("hello"), "'hello'");
-    });
-
-    it("escapes single quotes", () => {
-      assert.equal(shellEscape("it's"), "'it'\\''s'");
-    });
-
-    it("handles empty string", () => {
-      assert.equal(shellEscape(""), "''");
-    });
-
-    it("handles special characters", () => {
-      const input = 'echo "hello $world" && rm -rf /';
-      const escaped = shellEscape(input);
-      assert.ok(escaped.startsWith("'"));
-      assert.ok(escaped.endsWith("'"));
-      // Inside single quotes, everything is literal
-      assert.ok(escaped.includes("$world"));
-    });
-  });
-
-  describe("parseCmuxFocusedSnapshot", () => {
-    it("parses focused surface and pane refs", () => {
-      assert.deepEqual(
-        parseCmuxFocusedSnapshot({ focused: { surface_ref: "surface:3", pane_ref: "pane:2" } }),
-        { surfaceRef: "surface:3", paneRef: "pane:2" },
-      );
-    });
-
-    it("does not fall back to caller refs", () => {
-      assert.equal(
-        parseCmuxFocusedSnapshot({ caller: { surface_ref: "surface:1", pane_ref: "pane:1" } }),
-        null,
-      );
-    });
-
-    it("returns null for malformed values", () => {
-      assert.equal(parseCmuxFocusedSnapshot(null), null);
-      assert.equal(parseCmuxFocusedSnapshot({ focused: {} }), null);
-    });
-  });
-
-  describe("parseCmuxJson", () => {
-    it("returns null for malformed JSON text", () => {
-      assert.equal(parseCmuxJson("not json"), null);
-    });
-
-    it("parses valid JSON text", () => {
-      assert.deepEqual(parseCmuxJson('{"ok":true}'), { ok: true });
-    });
-  });
-
-  describe("parseCmuxFocusedSnapshotFromJson", () => {
-    it("returns null for malformed JSON text", () => {
-      assert.equal(parseCmuxFocusedSnapshotFromJson("not json"), null);
-    });
-
-    it("returns null when focused is absent or not an object", () => {
-      assert.equal(
-        parseCmuxFocusedSnapshotFromJson('{"focused":null,"caller":{"surface_ref":"surface:1","pane_ref":"pane:1"}}'),
-        null,
-      );
-      assert.equal(
-        parseCmuxFocusedSnapshotFromJson('{"caller":{"surface_ref":"surface:1","pane_ref":"pane:1"}}'),
-        null,
-      );
-    });
-
-    it("parses focused refs without falling back to caller refs", () => {
-      assert.deepEqual(
-        parseCmuxFocusedSnapshotFromJson(
-          '{"caller":{"surface_ref":"surface:1","pane_ref":"pane:1"},"focused":{"surface_ref":"surface:2","pane_ref":"pane:3"}}',
-        ),
-        { surfaceRef: "surface:2", paneRef: "pane:3" },
-      );
-    });
-  });
-
-  describe("parseCmuxPaneRefForSurface", () => {
-    it("parses top-level pane refs for a surface", () => {
-      assert.equal(
-        parseCmuxPaneRefForSurface({ surface_ref: "surface:7", pane_ref: "pane:4" }, "surface:7"),
-        "pane:4",
-      );
-    });
-
-    it("parses caller pane refs for identify --surface output", () => {
-      assert.equal(
-        parseCmuxPaneRefForSurface(
-          { caller: { surface_ref: "surface:7", pane_ref: "pane:4" } },
-          "surface:7",
-        ),
-        "pane:4",
-      );
-    });
-
-    it("returns null when the surface does not match", () => {
-      assert.equal(
-        parseCmuxPaneRefForSurface({ surface_ref: "surface:8", pane_ref: "pane:4" }, "surface:7"),
-        null,
-      );
-    });
-  });
-
-  describe("parseCmuxPaneRefForSurfaceFromJson", () => {
-    it("returns null for malformed JSON text", () => {
-      assert.equal(parseCmuxPaneRefForSurfaceFromJson("not json", "surface:7"), null);
-    });
-
-    it("parses caller refs from cmux identify --surface JSON text", () => {
-      assert.equal(
-        parseCmuxPaneRefForSurfaceFromJson(
-          '{"caller":{"surface_ref":"surface:7","pane_ref":"pane:4"}}',
-          "surface:7",
-        ),
-        "pane:4",
-      );
-    });
-  });
-
-  describe("zellij placement", () => {
-    const pane = (overrides: any) => ({
-      id: 1,
-      is_plugin: false,
-      is_floating: false,
-      is_selectable: true,
-      exited: false,
-      pane_rows: 20,
-      pane_columns: 80,
-      tab_id: 1,
-      ...overrides,
-    });
-
-    it("matches Zellij direction and minimum split rules", () => {
-      assert.equal(predictZellijSplitDirection(pane({ pane_rows: 5, pane_columns: 11 })), "right");
-      assert.equal(predictZellijSplitDirection(pane({ pane_rows: 11, pane_columns: 5 })), "down");
-      assert.equal(predictZellijSplitDirection(pane({ pane_rows: 5, pane_columns: 10 })), null);
-      assert.equal(predictZellijSplitDirection(pane({ pane_rows: 4, pane_columns: 80 })), null);
-
-      assert.equal(canSplitZellijPane(pane({ pane_rows: 5, pane_columns: 11 })), true);
-      assert.equal(canSplitZellijPane(pane({ pane_rows: 11, pane_columns: 5 })), true);
-      assert.equal(canSplitZellijPane(pane({ pane_rows: 5, pane_columns: 10 })), false);
-      assert.equal(canSplitZellijPane(pane({ pane_rows: 4, pane_columns: 80 })), false);
-
-      assert.equal(canSplitZellijPane(pane({ pane_rows: 30, pane_columns: 100 }), 80, 20), false);
-      assert.equal(canSplitZellijPane(pane({ pane_rows: 45, pane_columns: 100 }), 80, 20), true);
-      assert.equal(canSplitZellijPane(pane({ pane_rows: 30, pane_columns: 170 }), 80, 20), true);
-      assert.equal(canSplitZellijPane(pane({ pane_rows: 31, pane_columns: 47 }), 50, 10), false);
-      assert.equal(canSplitZellijPane(pane({ pane_rows: 31, pane_columns: 77 }), 50, 10), true);
-    });
-
-    it("uses tab-scoped split only when all Zellij split candidates are safe", () => {
-      const plan = selectZellijPlacement(
-        [
-          pane({ id: 10, tab_id: 1, pane_rows: 40, pane_columns: 120 }),
-          pane({ id: 11, tab_id: 1, pane_rows: 120, pane_columns: 100 }),
-          pane({ id: 12, tab_id: 2, pane_rows: 60, pane_columns: 200 }),
-        ],
-        10,
-      );
-
-      assert.deepEqual(plan, {
-        mode: "split",
-        anchorPaneId: 11,
-        targetPaneId: 11,
-        tabId: 1,
-        splitDirection: "down",
-      });
-    });
-
-    it("stacks when any Zellij split candidate would fall below Pi's configured minimum", () => {
-      const plan = selectZellijPlacement(
-        [
-          pane({ id: 10, tab_id: 1, pane_rows: 100, pane_columns: 47 }),
-          pane({ id: 11, tab_id: 1, pane_rows: 31, pane_columns: 77 }),
-        ],
-        10,
-        50,
-        10,
-      );
-
-      assert.deepEqual(plan, {
-        mode: "stack",
-        anchorPaneId: 11,
-        targetPaneId: 11,
-        tabId: 1,
-      });
-    });
-
-    it("stacks when Zellij would split a pane below Pi's usable minimum", () => {
-      const plan = selectZellijPlacement(
-        [
-          pane({ id: 10, tab_id: 1, pane_rows: 20, pane_columns: 20 }),
-          pane({ id: 11, tab_id: 1, pane_rows: 18, pane_columns: 60 }),
-          pane({ id: 12, tab_id: 1, pane_rows: 10, pane_columns: 70 }),
-        ],
-        10,
-      );
-
-      assert.deepEqual(plan, {
-        mode: "stack",
-        anchorPaneId: 11,
-        targetPaneId: 11,
-        tabId: 1,
-      });
-    });
-
-    it("never chooses the parent pane as the stack target", () => {
-      const plan = selectZellijStackPlacement(
-        [
-          pane({ id: 10, tab_id: 1, pane_rows: 60, pane_columns: 200 }),
-          pane({ id: 11, tab_id: 1, pane_rows: 10, pane_columns: 20 }),
-          pane({ id: 12, tab_id: 1, pane_rows: 8, pane_columns: 30 }),
-        ],
-        10,
-      );
-
-      assert.deepEqual(plan, {
-        mode: "stack",
-        anchorPaneId: 12,
-        targetPaneId: 12,
-        tabId: 1,
-      });
-    });
-
-    it("does not stack when the only usable pane is the parent", () => {
-      const plan = selectZellijStackPlacement(
-        [pane({ id: 10, tab_id: 1, pane_rows: 60, pane_columns: 200 })],
-        10,
-      );
-
-      assert.equal(plan, null);
-    });
-
-    it("stacks on the largest usable non-parent pane when none can split", () => {
-      const plan = selectZellijPlacement(
-        [
-          pane({ id: 10, tab_id: 1, pane_rows: 5, pane_columns: 10 }),
-          pane({ id: 11, tab_id: 1, pane_rows: 6, pane_columns: 8 }),
-          pane({ id: 12, tab_id: 2, pane_rows: 60, pane_columns: 200 }),
-        ],
-        10,
-      );
-
-      assert.deepEqual(plan, {
-        mode: "stack",
-        anchorPaneId: 11,
-        targetPaneId: 11,
-        tabId: 1,
-      });
-    });
-
-    it("ignores floating, plugin, exited, unselectable, and other-tab panes", () => {
-      const plan = selectZellijPlacement(
-        [
-          pane({ id: 10, tab_id: 1, pane_rows: 5, pane_columns: 10 }),
-          pane({ id: 11, tab_id: 1, pane_rows: 60, pane_columns: 200, is_floating: true }),
-          pane({ id: 12, tab_id: 1, pane_rows: 60, pane_columns: 200, is_plugin: true }),
-          pane({ id: 13, tab_id: 1, pane_rows: 60, pane_columns: 200, exited: true }),
-          pane({ id: 14, tab_id: 1, pane_rows: 60, pane_columns: 200, is_selectable: false }),
-          pane({ id: 15, tab_id: 2, pane_rows: 60, pane_columns: 200 }),
-        ],
-        10,
-      );
-
-      assert.equal(plan, null);
-    });
-
-    it("returns null when the parent pane cannot be found", () => {
-      assert.equal(selectZellijPlacement([pane({ id: 10 })], 99), null);
-    });
-  });
-
-  describe("isCmuxAvailable", () => {
-    it("returns boolean based on CMUX_SOCKET_PATH", () => {
-      // Can't easily mock env in node:test, just verify it returns a boolean
-      const result = isCmuxAvailable();
-      assert.equal(typeof result, "boolean");
-    });
-  });
-
-  describe("isWezTermAvailable", () => {
-    it("returns boolean based on WEZTERM_UNIX_SOCKET", () => {
-      const result = isWezTermAvailable();
-      assert.equal(typeof result, "boolean");
-    });
   });
 });

@@ -15,8 +15,6 @@ import {
   type CompletionPayload,
 } from "./completion.ts";
 
-import { getCoreTerminal, CoreRpcError, type CoreHostRef } from "./herdr-core.ts";
-
 export interface VisibleCompletionState {
   core: AgentRunState;
   childSequence: number;
@@ -81,7 +79,7 @@ export function observeVisibleCompletion(params: {
 
 export type VisibleControlEvidence =
   | { kind: "interrupt-requested"; mode: "process-abort" | "turn-escape" }
-  | { kind: "terminate-requested"; mode: "process-signal" | "herdr-pane-close" | "core-terminal-kill" }
+  | { kind: "terminate-requested"; mode: "process-signal" }
   | { kind: "process-exited"; exit: { kind: "native"; code: number | null; signal: string | null } | { kind: "shell"; shellStatus: number } | { kind: "process-not-found" } };
 
 export function recordVisibleControl(state: VisibleCompletionState, evidence: VisibleControlEvidence): void {
@@ -89,16 +87,6 @@ export function recordVisibleControl(state: VisibleCompletionState, evidence: Vi
     ...evidence, runId: state.core.runId, sourceId: `parent:${state.core.runId}`,
     sequence: ++state.parentSequence, observedAt: new Date().toISOString(),
   } as AgentRunEvidence);
-}
-
-export function confirmOwnedProcessGone(state: VisibleCompletionState, probe: (pid: number, signal: 0) => void = process.kill): boolean {
-  if (state.childPid === undefined) return false;
-  try { probe(state.childPid, 0); return false; }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false;
-    recordVisibleControl(state, { kind: "process-exited", exit: { kind: "process-not-found" } });
-    return true;
-  }
 }
 
 export type RexProcessProof = { block: string; wrapperStartFile: string };
@@ -131,7 +119,6 @@ export async function waitForVisibleCompletion(params: {
   state: VisibleCompletionState; childSnapshotFile: string; wrapperExitFile: string; sessionFile: string;
   transcriptStartLine: number; sessionRef?: string; signal: AbortSignal; interval?: number; onTick?: () => void | Promise<void>;
   processProbe?: (pid: number, signal: 0) => void;
-  coreHost?: CoreHostRef;
   rexProcess?: RexProcessProof;
 }) {
   for (;;) {
@@ -142,43 +129,8 @@ export async function waitForVisibleCompletion(params: {
       diagnostic(params.state, "completion observer", { reason: "invalid", error: error instanceof Error ? error.message : String(error) });
       status = projectAgentRunStatus(params.state.core);
     }
-    if (params.coreHost && !status.terminal) {
-      const host = params.coreHost;
-      let gone = false;
-      let wrapperAlive = false;
-      const startup = readWrapperStartRecord(host.wrapperStartFile, host.runId, host.address);
-      if (startup.ok && (host.wrapperPid === undefined || host.wrapperPid === startup.value.wrapperPid)) {
-        try { (params.processProbe ?? process.kill)(startup.value.wrapperPid, 0); wrapperAlive = true; }
-        catch (error) { gone = (error as NodeJS.ErrnoException).code === "ESRCH"; }
-      } else if (startup.ok) {
-        diagnostic(params.state, "wrapper start", { reason: "wrong-id", error: "native initial PID does not match wrapper" });
-      } else diagnostic(params.state, "wrapper start", startup);
-      if (!gone && !wrapperAlive) {
-        try { gone = (await getCoreTerminal(host)).state === "finished"; }
-        catch (error) {
-          if (error instanceof CoreRpcError && error.method === "terminal.get" && error.kind === "not_found") {
-            diagnostic(params.state, "Core observer", { reason: "unconfirmed", error: "registry absence is not original process-exit evidence" });
-          } else diagnostic(params.state, "Core observer", { reason: "invalid", error: error instanceof Error ? error.message : String(error) });
-        }
-      }
-      if (gone) {
-        const childPid = params.state.childPid;
-        if (childPid !== undefined) {
-          try { (params.processProbe ?? process.kill)(childPid, 0); gone = false; }
-          catch (error) { gone = (error as NodeJS.ErrnoException).code === "ESRCH"; }
-        }
-        // The last process probe can race a final writer or a newly observed Pi identity.
-        status = observeVisibleCompletion(params);
-        if (gone && params.state.childPid === childPid && !status.terminal && params.state.core.process.status !== "exited") {
-          recordVisibleControl(params.state, { kind: "process-exited", exit: { kind: "process-not-found" } });
-          status = projectAgentRunStatus(params.state.core);
-        }
-      }
-    } else if (params.rexProcess && !status.terminal) {
+    if (params.rexProcess && !status.terminal) {
       confirmRexProcessesGone(params, params.rexProcess, params.processProbe);
-      status = projectAgentRunStatus(params.state.core);
-    } else if (!params.coreHost && !params.rexProcess && params.state.core.control.status === "terminate-requested") {
-      confirmOwnedProcessGone(params.state, params.processProbe);
       status = projectAgentRunStatus(params.state.core);
     }
     if (status.terminal) {

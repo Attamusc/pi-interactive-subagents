@@ -1,6 +1,6 @@
 # pi-interactive-subagents
 
-Async subagents for [pi](https://github.com/badlogic/pi-mono) — spawn, orchestrate, and manage sub-agent sessions in multiplexer panes. **Fully non-blocking** — the main agent keeps working while subagents run in the background.
+Async subagents for [pi](https://github.com/badlogic/pi-mono) — spawn, orchestrate, and manage sub-agent sessions in Rex panes. **Fully non-blocking** — the main agent keeps working while subagents run in the background.
 
 https://github.com/user-attachments/assets/30adb156-cfb4-4c47-84ca-dd4aa80cba9f
 
@@ -29,34 +29,9 @@ subagent({ name: "Scout: DB", agent: "scout", task: "Map database schema" });
 pi install git:github.com/HazAT/pi-interactive-subagents
 ```
 
-Supported multiplexers:
+Start `pi` inside a local Rex terminal for Pi and native jobs. See [Rex backend](#rex-backend) for placement and [Requirements](#requirements) for the supported environment.
 
-- [cmux](https://github.com/manaflow-ai/cmux)
-- [tmux](https://github.com/tmux/tmux)
-- [zellij](https://zellij.dev)
-- [WezTerm](https://wezfurlong.org/wezterm/) (terminal emulator with built-in multiplexing)
-
-Start pi inside one of them:
-
-```bash
-cmux pi
-# or
-tmux new -A -s pi 'pi'
-# or
-zellij --session pi   # then run: pi
-# or
-# just run pi inside WezTerm — no wrapper needed
-```
-
-Core is selected automatically when `HC_TERMINAL_SOCKET` and a valid `HC_TERMINAL_ID` are inherited. Optional: set `PI_SUBAGENT_MUX=herdr|cmux|tmux|zellij|wezterm` to force a classic backend, or `PI_SUBAGENT_MUX=herdr-core` to require Core explicitly (see below).
-
-If your shell startup is slow and subagent commands sometimes get dropped before the prompt is ready, set `PI_SUBAGENT_SHELL_READY_DELAY_MS` to a higher value (defaults to `500`):
-
-```bash
-export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500
-```
-
-Subagent panes are created without stealing keyboard focus (cmux, tmux). Launch commands target child surfaces by explicit ID, so focus and command delivery are independent. Note: the `interactive` option controls parent status notifications, not terminal focus.
+**Migrating:** Rex is the only terminal backend. Remove `PI_SUBAGENT_MUX` from your configuration; Herdr (including Herdr Core), cmux, tmux, zellij, and WezTerm backends have been removed. Core-only Copilot, broader enforced Claude profiles, and managed native resume are retired. ACP is a separate opt-in, not a fallback for retired routes.
 
 ## What's Included
 
@@ -66,11 +41,11 @@ Subagent panes are created without stealing keyboard focus (cmux, tmux). Launch 
 
 | Tool                 | Description                                                                                 |
 | -------------------- | ------------------------------------------------------------------------------------------- |
-| `subagent`           | Spawn a sub-agent in a dedicated multiplexer pane (async — returns immediately)             |
-| `subagent_interrupt` | Interrupt a running Pi-backed subagent's current turn                                       |
+| `subagent`           | Spawn a sub-agent in Rex or dispatch to a configured ACP profile (async)             |
+| `subagent_interrupt` | Interrupt a Pi turn or cancel an ACP turn                                       |
 | `subagent_terminate` | Request a hard stop; Pi runs remain registered until process exit is proven                 |
 | `subagents_list`     | List available agent definitions                                                            |
-| `subagent_resume`    | Resume a previous sub-agent session (async)                                                 |
+| `subagent_resume`    | Resume a previous Pi subagent session (async)                                                 |
 
 | Command                    | Description                          |
 | -------------------------- | ------------------------------------ |
@@ -90,7 +65,7 @@ Subagent panes are created without stealing keyboard focus (cmux, tmux). Launch 
 
 Agent discovery follows priority: **project-local** (`.pi/agents/`) > **global** (`~/.pi/agent/agents/`) > **package-bundled**. Override any bundled agent by placing your own version in the higher-priority location.
 
-Definition parsing and effective model, thinking, tools, skills, system-prompt, and cwd resolution use the pinned `pi-agent-execution` contract. Discovery order and visible-only settings (`deny-tools`, spawning, auto-exit, interactive, and session mode) remain owned by this package. Its declared host profile is `visibleHerdrCapabilities`: persistent Pi sessions, activity snapshots, turn-level Escape, pane termination, session resume/fork, and user takeover, with no runtime timeout operation.
+Definition parsing and effective model, thinking, tools, skills, system-prompt, and cwd resolution use the pinned `pi-agent-execution` contract. Discovery order and visible-only settings (`deny-tools`, spawning, auto-exit, interactive, and session mode) remain owned by this package. Rex-backed Pi sessions support activity snapshots, turn-level Escape, pane termination, session resume/fork, and user takeover, with no runtime timeout operation.
 
 ---
 
@@ -98,11 +73,11 @@ Definition parsing and effective model, thinking, tools, skills, system-prompt, 
 
 ```
 1. Agent calls subagent()          → returns immediately ("started")
-2. Sub-agent runs in mux pane      → widget shows live status
+2. Sub-agent runs in a Rex pane      → widget shows live status
 3. User keeps chatting             → main session fully interactive
 4. Sub-agent requests completion   → widget shows `finishing`; pane and registry stay present
 5. Child process exit is proven    → result steered back as a normal completion/failure
-5. Main agent processes result     → continues with new context
+6. Main agent processes result     → continues with new context
 ```
 
 Multiple subagents run concurrently — each steers its result back independently as it finishes. The live widget above the input tracks all running agents:
@@ -185,36 +160,18 @@ subagent({ name: "Designer", agent: "game-designer", cwd: "agents/game-designer"
 
 Optional string overrides are trimmed. Blank or whitespace-only `model`, `skills`, `tools`, and `cwd` values are treated as omitted, so a named agent's configured default still applies.
 
-### Herdr task labels
-
-Herdr peers publish guarded presentation metadata such as `Pi | Scout: Auth`. Titles and labels are control-stripped and capped at 80 Unicode codepoints; narrow sidebar rows can still clip them. This does not change canonical harness identity, status, session identity, focus, or attention handling. A metadata failure stops launch; a newly created pane is closed, and a failed close names the retained pane.
-
-### Herdr Core backend
-
-Without an override, inherited `HC_TERMINAL_SOCKET` plus a syntactically valid `HC_TERMINAL_ID` (`t` followed by lowercase letters/digits) selects Core before classic indicators. Launch validates the live inherited terminal; stale or unsupported Core context fails closed without falling back. Explicit `PI_SUBAGENT_MUX` choices remain authoritative, including `herdr-core`, which never falls back. Without Core context, classic detection retains its order (Herdr, cmux, tmux, zellij, WezTerm). Core requires the pinned `pi-agent-execution` Core profile, a Node-hosted Pi CLI, and a live inherited Core terminal. Interactive children additionally require the parent's unique space/tab/pane placement in Core's `herdr-app` layout document, maintained by a desktop or mobile client. No desktop `herdr-app` executable or app-home configuration is needed. The extension does not install or start Core or a client.
-
-Launch and resume prepare one artifact-backed Bash wrapper before `terminal.run`. The wrapper invokes the canonical parent Pi package entrypoint with the parent's absolute Node executable, preserves PATH and the selected profile, and derives its surface from its own Core identity. Pi-only identity and immutable launch/resume policy are assigned inline rather than inherited by Core recovery shells. Private startup and exit records distinguish the original wrapper from a later recovery shell; a recovery shell never means the original Pi continued or succeeded.
-
-Presentation follows the resolved `interactive` flag on both launch and resume. Interactive placement comes from captured-endpoint, Core-identity-checked `doc.get({name:"herdr-app"})` reads. With no `on` parameter, this reads the captured Core's machine-owned local layout, not a merged multi-machine view. The parser validates the document envelope and recursive block/row/column/stack shape, requiring document-wide uniqueness of space IDs, tab IDs and nonempty node IDs. Supported block content kinds are terminal, mod, tab (including its context alias), and agent; unknown kinds fail closed. Only terminal blocks are matched by exact address; a remote-qualified address such as `remote/t1` cannot match local `t1`. Parent space/tab labels are optional hints; supplied hints must match the document. Missing, ambiguous or malformed parent placement stops before `terminal.run`. Children carry the derived space/tab labels; the client adopts them without plugin layout writes or focus commands. Bounded polling verifies the exact child occurs once in the expected space/tab with a distinct pane; failure uses the existing owned kill/remove cleanup. Autonomous children omit adoption labels and remain Core parented child-agent rows, available through peek; they require neither parent labels nor layout document reads. Explicit `interactive` overrides the inferred presentation, not the agent's independent `auto-exit` policy: an auto-exit agent still closes after its turn. For a retained session, use a non-auto-exit agent or resume with `autoExit: false`; resume presentation is the inverse of that flag. Core terminal names combine a sanitized task-title prefix with the existing run ID suffix (up to 32 ASCII characters total), so repeated task titles do not collide. The extension never renames the parent tab, writes the layout document, or issues create/split/focus commands.
-
-Fake-Core tests cover document placement, client adoption, launch/resume and cleanup, with desktop CLI invocation forbidden. Earlier native smoke testing on Core 0.1.19 and herdr-app 0.1.14 covered autonomous spawn and interactive resume, including placement, focus preservation, result delivery and cleanup. A separate Core 0.1.21 mobile-only probe confirmed labeled terminal adoption into the same tab/different pane for an unlabeled parent, visibility without focus stealing, and native cleanup; it was a placement probe, not an end-to-end plugin launch test. Opening peek and the inverse native mode combinations were not exercised.
-
-Escape uses the captured Core owner. Hard termination requests Core terminal kill; removal is a separate cleanup step after completion evidence. Unknown exit is not success, and a still-running original wrapper prevents Pi-disappearance fallback. Failed setup remains in direct-child ownership accounting, including launches whose acknowledgment could not be confirmed. Ordinary shutdown or reload reconciles those runs by their captured endpoint/Core ID, parent, run label and wrapper path; it never submits a replacement launch or targets an ambiguous address. Failed setup reports its tool error once, without a later completion result. Accepted kills are not repeated when only removal needs retrying. Persistent cleanup failure writes a private, bounded recovery descriptor under the run's artifact directory and reports its path on stderr; unknown addresses/PIDs stay unknown. Fatal parent/owner loss is best-effort native policy, not a cleanup guarantee.
-
 ### Rex backend
 
-Start `pi` normally inside a Rex terminal on a same-user local server with Rex API 31 or newer (tested with API 31 and 32). Rex supplies `REX_BLOCK`; the plugin verifies the block and its session using `REX_SERVER` when available, or native `rex whoami` without autostart. No mux environment variable needs to be set manually. Explicit `PI_SUBAGENT_MUX` overrides still win, and existing mux markers take precedence over an inherited Rex block when running inside an inner multiplexer. Set `PI_SUBAGENT_REX_BIN` to an absolute path only to override the bundled CLI.
+Start `pi` normally inside a Rex terminal on a same-user local server with Rex API 31 or newer (tested with API 31 and 32). Rex supplies `REX_BLOCK`; the plugin verifies the block and its session using `REX_SERVER` when available, or native `rex whoami` without autostart. Set `PI_SUBAGENT_REX_BIN` to an absolute path only to override CLI resolution.
 
 - **Interactive:** start the Pi child in a split beside the parent without taking focus.
-- **Background:** start the Pi child in an unfocused tab in the same Rex session. The tab and pane both use the task name and short run ID. Rex does not have Herdr Core’s child-agent row/peek presentation.
+- **Background:** start the Pi child in an unfocused tab in the same Rex session. The tab and pane both use the task name and short run ID.
 
 Placement uses the resolved `interactive` flag. `auto-exit` still controls lifetime independently. `subagent_resume` uses a split when retaining the Pi conversation and a background tab when auto-exiting. Escape goes to the exact child block. Hard-close is a request, not exit proof; the parent still waits for the existing completion evidence. An ambiguous launch reports its unique run label and is not retried or cleaned up by guessing a pane.
 
-Rex also supports one-shot Claude jobs from a trusted read-only profile: `Read`/`Glob`/`Grep`, `dontAsk`, no MCP, and an already trusted workspace. Copilot, broader enforced Claude profiles, and managed native resume still require Herdr Core. Remote Rex connections are not supported by this adapter.
-
 ### Delegation with harness permissions
 
-A trusted user or package definition can select `runner: claude` or `runner: agy` and `permission-policy: harness`. For example:
+A trusted user or package definition can select `runner: claude` or `runner: agy` and `permission-policy: harness`. The installed CLI must match the exact `runner-version`. For example:
 
 ```yaml
 ---
@@ -229,41 +186,15 @@ interactive: false
 Inspect the requested change and report findings without editing files.
 ```
 
-This is a one-shot, local Rex job. Use Codex or Copilot only through their separately supported routes; they are not part of this permission mode. Pi passes the body as guidance, leaves native tools, MCP servers, plugins, and hooks configured as they already are, and rejects requested enforced restrictions or Pi tool overrides before launch. **The example guidance does not prevent writes.** The person using the profile must trust the workspace and configure the receiving CLI's permissions. Claude requires existing saved native trust; no runner signs in, grants trust, or approves permission prompts on the user's behalf. AGY disables paid-credit fallback for the invocation with the documented [`useG1Credits`](https://antigravity.google/docs/cli/reference/) setting.
+This is a one-shot, local Rex job. Pi passes the body as guidance, leaves native tools, MCP servers, plugins, and hooks configured as they already are, and rejects requested enforced restrictions or Pi tool overrides before launch. **The example guidance does not prevent writes.** The person using the profile must trust the workspace and configure the receiving CLI's permissions. Claude requires existing saved native trust; no runner signs in, grants trust, or approves permission prompts on the user's behalf. AGY disables paid-credit fallback for the invocation with the documented [`useG1Credits`](https://antigravity.google/docs/cli/reference/) setting.
 
-The host allows up to 30 minutes for a delegated Claude or AGY job, including startup. AGY gets the same budget as its print timeout. The host validates the CLI result separately from process exit and uses Rex's existing correlated process and block cleanup. A permission denial reported by the CLI or invalid result is a failed delegation, even after exit zero. Google's [headless CLI contract](https://antigravity.google/docs/cli/headless/) puts soft denials on stderr and supplies a JSON result on stdout. AGY jobs with unclassified stderr are rejected rather than reported as successful; the private capture remains available. Fork, managed resume, interactive approval, and runner installation are out of scope. Existing explicit Claude permissions profiles retain their behavior.
+The host allows up to 30 minutes for a delegated Claude or AGY job, including startup. AGY gets the same budget as its print timeout. The host validates the CLI result separately from process exit and uses Rex's correlated process and block cleanup. A permission denial or invalid result is a failed delegation, even after exit zero. Google's [headless CLI contract](https://antigravity.google/docs/cli/headless/) puts soft denials on stderr and supplies a JSON result on stdout. AGY jobs with unclassified stderr are rejected; the private capture remains available. Fork, managed resume, interactive approval, and runner installation are out of scope. The separate restricted Claude route is described below.
 
 To exercise Pi placement and both delegated CLI paths with stub executables on a disposable Rex server, run `PI_TEST_REX_LIVE=1 PI_TEST_PI_BIN=/absolute/path/to/pi PI_SUBAGENT_REX_BIN=/absolute/path/to/rex node --test test/integration/rex-live.test.ts`. The test starts and stops its own Rex server without signing in. Add `PI_TEST_REX_DELEGATED_DEADLINE=1` to verify that Rex removes an AGY job when its deadline fires. The offline fixture verifies the 30-minute budget and accelerates that one timer; other timers and production behavior are unchanged.
 
-### Copilot native jobs (development contract 2)
+### Restricted Claude jobs
 
-A trusted global-user or installed-package definition may select `runner: copilot` with an explicit `runner-version`, native `model`, `native-allow`/`native-deny` arrays, `workspace-trust: existing|session`, `auto-exit: true`, and effective `interactive: false`. Project native fields and project shadows of trusted native roles fail before launch; origin comes from canonical host discovery, never frontmatter. Ordinary project Pi precedence remains supported. Explicit unknown agent names fail before launch; calls without an agent still launch Pi. Tool schemas reject unknown fields. Errors are scoped to the requested declared name (or filename fallback): a requested invalid native definition or shadow fails, while unrelated invalid files do not disable ordinary Pi roles. Legacy Pi-only symlinks may resolve outside discovery roots but receive no native origin authority; native escapes still fail. Definition hashes cover the same bytes consumed by parsing.
-
-This path requires Core but does not resolve or launch a child Pi runtime. It finds the installed `copilot` on the host PATH and verifies the requested cache manifest/app under the installed toolchain's `~/.copilot/pkg/<platform>-<arch>/<version>` layout. It never installs, updates, probes an account, strips a provider prefix, or changes the model. The actual child prefix is `/usr/bin/env COPILOT_AUTO_UPDATE=false <PATH-entry> --prefer-version <version>`. The target is validated without replacing the invoked PATH entry, preserving mise shim argv[0] dispatch. Canonical `thinking: off` maps to native reasoning `none`; other supported reasoning levels pass through unchanged. Headless text flags are `--silent --stream off --no-color --output-format text`; each new job gets a host-generated unique `--name`, and only session-trust definitions receive `--trust-folder`. Grants come solely from the trusted definition. All shell tokens are escaped independently. Existing native integrations can still initialize; these permissions are not an OS sandbox.
-
-Core remains the foreground process/pipeline and control owner. An ordinary pipefail/noclobber wrapper (umask077) tees complete current-job stdout to an exclusively created0600 private file and streams it to Core; stderr is a separate private diagnostic file. A correlated post-pipeline status proves capture drained. The model sees at most a UTF-8-safe64KiB stdout tail with explicit source/path/truncation and diagnostics, not a full native conversation export. The watcher requires correlated `finished`, actual Core `reason: exited`, process status and confirmed capture; null/unknown reasons do not invent parent control requests or become success. Invocation completion leaves taskOutcome unknown and fabricates no usage. Busy/transport/invalid-reply/timeouts continue observation; identity loss/Core changes/not-found retain an unconfirmed owned run. Local capture reads retry; unconfirmed capture retains raw files. Abort, terminate and shutdown share the existing owner promise and an accepted/ambiguous-sent kill guard. A preflight failure or definite Core rejection allows a later explicit retry; a sent kill with an uncertain reply is only re-observed, never blindly resent. Cleanup/capture failures are included in human/model diagnostics.
-
-The ordinary pre-exec entry shell records its own PID and run ID before exec, in a private sidecar. A wrapper finishing after a stop is not native closure: controlled cleanup also requires the known entry PID to be absent (signal0/ESRCH), or it remains unconfirmed on alive/EPERM/missing evidence. Natural complete pipeline/status evidence remains valid. Core is the only production termination controller; the extension never kills the entry PID directly and does not certify unrecorded descendants. A real kill may lack final capture status: after an accepted stop and confirmed Core finish, missing status goes directly to the entry probe and truthful partial-capture path, including during ordinary session shutdown. Confirmed entry/Core closure may remove the terminal with explicitly partial output, never normal success; otherwise owner state and raw files are retained with a recovery descriptor.
-
-Stop/cleanup observation has a ten-second caller budget, returning unconfirmed instead of blocking session shutdown indefinitely. Old-module polling is detached on shutdown/reload; already in-flight RPCs retain their finite transport timeouts but cannot submit a late kill after the stop deadline. An active parent's ordinary observer can continue until closure or its stop budget. Recovery descriptors preserve the exact Core owner and known entry PID for uncertain cases. After a shared sleeping/in-flight observer detaches, cleanup may run the existing observation once more for a cached finished Core program after an accepted stop or a natural `exited` finish, using the same deadline and without another kill or read RPC. For exactly missing final status in that stopped state, a known-alive entry may be probed twice more at 25ms intervals within the remaining deadline (at most50ms per proof pass); EPERM/missing/unconfirmed evidence is not retried this way. A partial-capture recovery receipt can remain after proven closure as historical evidence, not an active owner.
-
-Native definitions accept only undefined or `session-mode: new` mode and reject fork/lineage, Pi tool controls, nonblank model/skill/prompt overrides and explicit Pi system-prompt modes. Blank optional overrides inherit defaults as on Pi. Selected native skills are supplied by the **parent** Pi catalog (`getCommands()`), never a child Pi session or Copilot skill discovery. Only winning `user` + `top-level|package` provenance is accepted. Missing provenance fails closed when configured trusted roots cannot establish it; file paths or frontmatter assertions alone are not trust proof. The canonical file bytes and skill directory are captured once, then compiled with the role, task-tool binding hint and task into a headless prompt bounded to60KiB. Oversize/NUL or unsupported prompt modes fail before Core launch, without truncating instructions. No `--add-dir`, duplicate skill tree or native system-prompt replacement is implied.
-
-A separate **read-only, rejection-only** public-SDK inventory covers SDK-resolved project roots, ancestor `.agents` skills, configured paths and installed project packages. It supplies names, never prompt bodies. Project-name collisions reject even if the parent catalog's winner is trusted; symlinks retain project scope. Disabled project skill candidates count conservatively. Any project extension (including disabled extensions, excluding SDK built-ins) blocks selected-skill delivery because dynamic `resources_discover` paths cannot be observed without executing it. Inventory uses custom read-only settings storage, empty global package settings, and missing-package `error`, never installation, file locks or extension execution. `PI_OFFLINE` plus configured project packages fails closed. Forcing project trust here only over-approximates reads/rejections, including when the parent distrusts that project. This is not a claim to enumerate custom embedded `skillsOverride`/loader hidden losers or hidden temporary CLI resources; temporary winners still reject, while user-extension resources retain user authority. Same-user filesystem races/tampering are outside this origin boundary.
-
-Standard MCP declarations use only `{home}`, `{node}`, `{parentCwd}`, `{managedSessionId}` and `{env.PI_TODO_PATH}` literal substitutions. Per-job `--additional-mcp-config` JSON uses local stdio servers. The task binding explicitly sets current trusted host Node and `env.HOME`; it carries captured parent cwd, one `--store-override=<literal>` token (including `--store-override=`), stable managed actor and trusted action list. No general Pi-tool exporter, shell evaluation, secret-environment copy or inherited task-store fallback is added. A required missing task binding fails before Core. `todo(...)` role examples refer to MCP server `tasks`, tool `todo`, without duplicating role bodies.
-
-Use `subagent_resume({managedSessionId, message, agent?, autoExit?})` for a **closed** managed native invocation. The ID is caller-owned, not a terminal address, native-history selector or snapshot path. Exactly one of it and Pi `sessionPath` is required. Native resumes require a nonblank follow-up message and `autoExit` omitted/true; `agent` is native-only trusted same-runner profile selection. Pi file resume uses `sessionPath`; `name` is Pi-only. Claude native jobs use the same managed native resume contract. Caller transcript custom entries plus runtime records retain native name, scope literals, stable actor, skill bytes and definition origin/hash—never executable commands/grants/runtime paths. Only the current caller branch is restored. Active, launch-unconfirmed and closure-unconfirmed invocations cannot resume concurrently. A branch without the recorded launch cannot gain authority merely because an abandoned invocation closes; returning to an unclosed branch record remains conservatively blocked.
-
-Default resume re-discovers the trusted definition and requires matching hash and origin. Missing/changed definitions block until explicit trusted profile selection; project definitions/shadows cannot supply that profile. Default skill bytes, cwd, native name and task actor stay captured, while host HOME/Node and executable policy are current trusted runtime values. Explicit profiles resolve their own trusted skills/grants/actions without treating prior grants as authority. New Core programs use the same managed `--resume <name>`, not `--name` or a new conversation. Worker-controlled sidecars do not create resume authority. Caller records prevent model-path/project injection, not same-user shell tampering. No definitions are installed or activated by this change. Read-only argv/config tests do not certify live native permission denial or an OS sandbox.
-
-Malformed or future-version native records do not disable Pi/Claude startup or result delivery; native resume still rejects the invalid branch. Failure to persist closure after proven Core/native cleanup is reported independently: resources release, but durable native authority stays open/unproven. A definite preparation failure or explicitly refused run with verified zero owned matches can restore the **prior** closed record, never fabricate closure for the failed attempt. Restoration requires the same caller, a still-valid runtime and the current branch's latest record matching that attempt. Lost acknowledgements, setup-cleanup uncertainty and any possibly launched/owned run remain open and blocked; they are not retried automatically. Fresh definition lookup uses caller cwd for project precedence/shadows, not the host process cwd.
-
-Development verification consumes the coordinator-verified contract-2 npm tarball as a no-save/no-lockfile overlay. The published dependency pin remains unchanged until the separate release gate; this is not a clean released-pin installation claim. Deterministic tests use private fake Core sockets and fake CLI executables only, with no live credentials or default Core connection.
-
-### Claude native jobs
-
-Trusted `runner: claude` jobs use private current-job capture. Herdr Core supports managed native resume for explicit permission profiles. Rex supports only the one-shot routes described above. See [Claude native jobs](docs/claude-native-jobs.md) for version, trust, permission, MCP and skill controls.
+Trusted `runner: claude` definitions can also use the distinct one-shot restricted route: `Read`/`Glob`/`Grep`, `dontAsk`, no MCP, and an already trusted workspace. See [Claude native jobs](docs/claude-native-jobs.md) for the profile and preflight rules.
 
 ### Skill bootstrap
 
@@ -272,6 +203,59 @@ For Pi-backed launches, selected skills are resolved inside the child session, u
 The canonical selected skill content and source metadata are stored in the session's strict resume policy. A resumed child replays that immutable snapshot instead of rediscovering names or rereading files, so local skill changes cannot silently change an existing session's authority. `subagent_resume` cannot supply replacement skills.
 
 ---
+
+## Discover delegation targets
+
+Call `subagent_capabilities({ search: "claude" })` before choosing a route. The optional search matches the target ID, runner, provider route, or configured model. Each target includes the exact selector to pass to `subagent` (`agent` or `acpProfile`), placement, permission policy, available control types, and known blockers. The separate Pi model list reflects the parent's model scope, not the child's eventual authentication.
+
+`preflight_required` means a target is configured with no known local blocker. It does **not** prove availability: launch still checks Rex identity, workspace trust, native runner version, and supported controls. The catalog does not run configured executables or connect to an ACP socket. An ACP profile whose model cannot be determined without a connection reports it as unknown. Provider-route names identify configured routes, not the model actually executed, and permission policies aren't proof of read-only filesystem isolation.
+
+## Read-only council
+
+`/skill:council` coordinates three approved, distinct provider routes through the normal subagent dispatcher. Each must see the same frozen revision behind a host-enforced read-only boundary. The skill attributes each result or blocker to its launch receipt and never substitutes a provider. It doesn't create a sandbox or grant access to a provider.
+
+The offline Linux fixture exercises Pi, Claude and AGY routes with a private Rex server and a read-only Bubblewrap mount. Set `PI_TEST_REX_COUNCIL=1` alongside the usual `PI_TEST_REX_LIVE=1`, `PI_TEST_PI_BIN` and `PI_SUBAGENT_REX_BIN` inputs to run `node --test test/integration/rex-live.test.ts`. It uses fake native CLIs and an offline Pi provider, not live model accounts.
+
+## Headless ACP profiles
+
+Native Claude and AGY definitions keep their existing one-shot Rex runner and policy checks. ACP is a separate opt-in: a `command` profile starts one detached worker on the parent’s local Rex server or an explicitly configured remote Rex server. A `socket` profile connects to an externally managed worker. Managed local ACP requires a local Rex parent; managed remote ACP and external sockets do not require `REX_BLOCK`.
+
+Set `PI_SUBAGENT_ACP_CONFIG` to an absolute, user-owned JSON file with mode `0600`. Every profile needs an absolute worker-side `cwd` and exactly one of `command` or `socket`. A managed command is an argv array starting with a trusted executable on the worker. Do not put secrets into argv. For a socket profile, use an owner-only directory and socket; a private Rex Unix-socket forward can carry a remote endpoint.
+
+```json
+{
+  "local-worker": {
+    "command": ["/absolute/path/to/acp-agent", "--stdio"],
+    "cwd": "/absolute/path/to/local/checkout",
+    "timeoutMs": 120000
+  },
+  "forwarded-worker": {
+    "socket": "/run/user/1000/acp-private/worker.sock",
+    "cwd": "/absolute/path/on/worker"
+  },
+  "managed-remote": {
+    "command": ["/opt/acp/agent", "--stdio"],
+    "cwd": "/private/tmp/worker-checkout",
+    "remote": {
+      "endpoint": "https://rex-worker.example.net",
+      "hostId": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+      "principalId": "12345678",
+      "session": "session:bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+      "node": "/opt/node/bin/node",
+      "relay": "/opt/acp/acp-worker.mjs",
+      "socketDir": "/private/tmp/acp-sockets"
+    }
+  }
+}
+```
+
+```typescript
+subagent({ name: "Local check", task: "Run the approved check.", acpProfile: "local-worker" });
+```
+
+For managed remote ACP, take the endpoint, `hostId` and `principalId` from the approved server's `rex whoami --json` fields `endpoint`, `host_id` and `principal.user_id`. The session must already exist, and the server must authenticate the caller over Tailscale. Pre-stage Node, the matching `pi-extension/subagents/acp-worker.mjs` relay, and the agent executable yourself. Use the output of `pwd -P` for the worker's checkout and a short physical socket directory owned by the worker user with mode `0700`. The extension does not stage files, install software, or create sessions. After readiness it starts one Rex Unix-socket forward; the catalog does not contact the worker.
+
+Use only `name`, `task` and `acpProfile` for an ACP dispatch. The worker must speak ACP v1 and advertise session close. The client denies permission requests and does not offer client-side filesystem or terminal capabilities; native tools on the host are not sandboxed by ACP. Use the returned run ID with `subagent_interrupt` to request cancellation. A disconnect or deadline never replays a prompt; inspect the owning Rex job before retrying. Managed runs return the Rex block receipt and separately report its observed exit. `subagent_terminate` can request closure of a managed block; block removal and ACP session close don’t prove process exit. An uncertain managed checkout is blocked from reuse in that parent session. Remote jobs also report forward cleanup separately. Rex may reconnect its transport, but Pi never reopens a dropped ACP connection or resubmits the task. Externally managed workers remain under their operator’s lifecycle control. ACP resume is not supported.
 
 ## Interrupting a running subagent
 
@@ -287,7 +271,7 @@ This sends Escape to the child pane, cancelling the in-progress model turn. The 
 
 This is a turn-level interrupt, not a method for forcibly terminating a subagent session.
 
-> **Note:** Turn-only interrupt supports Pi-backed subagents only. Native Claude and Copilot jobs require `subagent_terminate` for a correlated hard stop.
+> **Note:** ACP uses its own turn cancellation. One-shot native Claude and AGY jobs require `subagent_terminate` for a correlated hard stop.
 
 ### Hard termination
 
@@ -305,10 +289,9 @@ The `caller_ping` tool lets a subagent request help from its parent agent. When 
 - `message` (required): What you need help with
 
 **`subagent_resume` parameters:**
-- Exactly one of `sessionPath` (Pi child `.jsonl`) or `managedSessionId` (caller-owned native reference)
-- `agent` (native only, optional): Trusted same-runner profile; never raw grants or snapshot paths
-- `name` (Pi only, optional): Display name for the resumed pane (defaults to `Resume`)
-- `message` (optional for Pi, required for native headless jobs): Follow-up prompt to send after resuming
+- `sessionPath` (required): Path to the Pi child's `.jsonl` session
+- `name` (optional): Display name for the resumed pane (defaults to `Resume`)
+- `message` (optional): Follow-up prompt to send after resuming
 - `autoExit` (optional): Whether the resumed session should auto-exit after its next response. Defaults to `true` for autonomous follow-up work; set `false` when resuming for an interactive handoff.
 
 **Interaction flow:**
@@ -564,27 +547,8 @@ Every sub-agent session displays a compact tools widget showing available and de
 ## Requirements
 
 - [pi](https://github.com/badlogic/pi-mono) — the coding agent
-- One supported multiplexer:
-  - [cmux](https://github.com/manaflow-ai/cmux)
-  - [tmux](https://github.com/tmux/tmux)
-  - [zellij](https://zellij.dev)
-  - [WezTerm](https://wezfurlong.org/wezterm/)
-
-```bash
-cmux pi
-# or
-tmux new -A -s pi 'pi'
-# or
-zellij --session pi   # then run: pi
-# or
-# just run pi inside WezTerm
-```
-
-Optional backend override:
-
-```bash
-export PI_SUBAGENT_MUX=cmux   # or tmux, zellij, wezterm
-```
+- For Pi, native Claude/AGY and managed local ACP: a same-user local Rex terminal on API 31 or later. Start `pi` normally there so it inherits `REX_BLOCK`.
+- For managed remote ACP: the Rex CLI and an approved, configured remote Rex server. For external ACP: access to the configured private Unix socket. Neither requires a local Rex terminal.
 
 ---
 

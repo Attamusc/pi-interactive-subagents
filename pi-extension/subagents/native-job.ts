@@ -2,8 +2,9 @@ import { lstatSync, accessSync, constants, readFileSync, realpathSync, statSync,
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { bindNativeMcp, requireTrustedNativeOrigin, type NormalizedAgentDefinition, type NativeScopeBindings } from 'pi-agent-execution';
-import { shellEscape } from './cmux.ts';
+import { requireTrustedNativeOrigin, type NormalizedAgentDefinition } from 'pi-agent-execution';
+import { canUseRestrictedClaudeOnRex } from './capabilities.ts';
+import { shellEscape } from './shell.ts';
 
 export interface NativeCapturePaths { stdout: string; stderr: string; status: string }
 
@@ -85,15 +86,14 @@ export interface NativeHostContext {
   parentCwd: string; managedSessionId: string; nativeName: string;
   env: NodeJS.ProcessEnv;
   skills?: readonly import('pi-agent-execution').NativeSkillSnapshot[];
-  bindings?: NativeScopeBindings;
   resume?: boolean;
 }
 
 /** Authority and supported modes precede lookup/version probing; no task is launched here. */
 export function prepareNativeJob(definition: NormalizedAgentDefinition, params: NativeJobParams, context: NativeHostContext) {
   requireTrustedNativeOrigin(definition.origin);
-  if (!['copilot', 'claude'].includes(definition.runner) || !definition.native) throw new Error('A trusted native policy is required');
-  const policy = definition.native;
+  if (!canUseRestrictedClaudeOnRex(definition)) throw new Error('Rex requires a restricted Claude policy: Read/Glob/Grep only, dontAsk, no MCP');
+  if (context.resume) throw new Error('Native resume is unsupported');
   if (definition.metadata['auto-exit'] !== true || (params.interactive ?? definition.metadata.interactive ?? false) !== false) {
     throw new Error('Native jobs require auto-exit: true and interactive: false');
   }
@@ -107,61 +107,7 @@ export function prepareNativeJob(definition: NormalizedAgentDefinition, params: 
     throw new Error('Native jobs cannot enforce Pi tools/deny-tools/spawning controls; use native-allow/native-deny');
   }
   if ((definition.skills ?? []).some((name, index) => context.skills?.[index]?.name !== name) || (context.skills?.length ?? 0) !== (definition.skills?.length ?? 0)) throw new Error('Native selected skills require trusted host skill bindings');
-  const bindings = context.bindings ?? { parentCwd: context.parentCwd, managedSessionId: context.managedSessionId, todoPathLiteral: context.env.PI_TODO_PATH ?? '' };
-  if (bindings.parentCwd !== context.parentCwd || bindings.managedSessionId !== context.managedSessionId) throw new Error('Native MCP binding scope mismatch');
-  const home = context.env.HOME || homedir();
-  const mcp = bindNativeMcp(policy, { ...bindings, home, node: process.execPath });
-  if (policy.allow.some(value => value.startsWith('tasks(') || value.startsWith('mcp__tasks__')) && !mcp.tasks) throw new Error('Required tasks MCP binding is missing');
-  if (mcp.tasks) {
-    const args = mcp.tasks.args;
-    const actions = args[args.indexOf('--actions') + 1]?.split(',') ?? [];
-    const supportedActions = ['list', 'list-all', 'get', 'create', 'update', 'append', 'delete', 'claim', 'release'];
-    if (args.some(arg => /^--(?:allow-force|force)(?:=|$)/.test(arg)) || !actions.length || actions.some(action => !supportedActions.includes(action))) {
-      throw new Error('Tasks MCP requires declared supported actions and no assignment-force flags');
-    }
-    if (mcp.tasks.command !== process.execPath || mcp.tasks.env?.HOME !== home
-      || ['--scope-cwd', '--actor', '--actions'].some(flag => args.filter(arg => arg === flag).length !== 1)
-      || args[args.indexOf('--scope-cwd') + 1] !== bindings.parentCwd
-      || args.filter(arg => arg.startsWith('--store-override=')).length !== 1
-      || !args.includes(`--store-override=${bindings.todoPathLiteral}`)
-      || args[args.indexOf('--actor') + 1] !== bindings.managedSessionId
-      || !args[args.indexOf('--actions') + 1]?.trim()) throw new Error('Tasks MCP binding requires explicit host node/HOME, captured scope, store override, actor and actions');
-  }
-  if (definition.runner === 'claude') return prepareClaudeJob(definition, params, context, bindings, home, mcp);
-  const mcpConfig = Object.keys(mcp).length ? JSON.stringify({ mcpServers: Object.fromEntries(Object.entries(mcp).map(([name, server]) => [name, { type: 'local', ...server, tools: ['*'] }])) }) : undefined;
-  if (definition.systemPrompt?.mode) throw new Error('Copilot cannot materialize Pi system-prompt modes; use the definition body as role instructions');
-  if (!definition.model || definition.model.includes('/')) throw new Error('Copilot requires a native model name, not a provider-prefixed Pi model');
-  if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$/.test(policy.runnerVersion)) throw new Error('Copilot requires an explicit cached runner-version');
-  if (!/^[A-Za-z0-9._-]{1,128}$/.test(context.nativeName)) throw new Error('Invalid host-owned native session name');
-  const prompt = [definition.systemPrompt?.text,
-    mcp.tasks ? 'Binding hint: todo(...) examples refer to MCP server tasks, tool todo. Use only its declared actions.' : undefined,
-    ...(context.skills ?? []).map(skill => `Skill: ${skill.name}\nBase directory: ${skill.baseDir}\n${skill.body}`),
-    params.task].filter(Boolean).join('\n\n');
-  if (Buffer.byteLength(prompt) > 60 * 1024 || prompt.includes('\0')) throw new Error('Copilot prompt exceeds 60 KiB or contains NUL; instructions were not truncated');
-  const cwd = resolve(context.parentCwd, params.cwd?.trim() || definition.cwd || '.');
-  if (!statSync(cwd).isDirectory()) throw new Error('Copilot cwd must be an existing directory');
-  const cached = join(home, '.copilot', 'pkg', `${process.platform}-${process.arch}`, policy.runnerVersion);
-  let manifest: any;
-  try { manifest = JSON.parse(readFileSync(join(cached, 'package.json'), 'utf8')); accessSync(join(cached, 'app.js'), constants.R_OK); }
-  catch { throw new Error(`Copilot ${policy.runnerVersion} is not cached in the installed toolchain; install it explicitly outside this job`); }
-  if (manifest.version !== policy.runnerVersion) throw new Error('Cached Copilot manifest does not match runner-version');
-  const executable = (context.env.PATH ?? '').split(delimiter).filter(isAbsolute).map(dir => join(dir, 'copilot')).find(path => {
-    try { accessSync(path, constants.X_OK); return statSync(path).isFile(); } catch { return false; }
-  });
-  if (!executable) throw new Error('Copilot executable is not installed on the host PATH; no installation was attempted');
-  realpathSync(executable); // Validate the target, but preserve shim argv[0] dispatch.
-  const argv = ['/usr/bin/env', 'COPILOT_AUTO_UPDATE=false', executable, '--prefer-version', policy.runnerVersion,
-    '--model', definition.model, ...(definition.thinking ? ['--reasoning-effort', definition.thinking === 'off' ? 'none' : definition.thinking] : []),
-    '--silent', '--stream', 'off', '--no-color', '--output-format', 'text',
-    ...policy.allow.map(value => `--allow-tool=${value}`), ...policy.deny.map(value => `--deny-tool=${value}`),
-    ...(mcpConfig ? ['--additional-mcp-config', mcpConfig] : []),
-    context.resume ? '--resume' : '--name', context.nativeName, ...(!context.resume && policy.workspaceTrust === 'session' ? ['--trust-folder'] : []), '--prompt', prompt];
-  return {
-    argv, cwd,
-    nativeReference: { runner: 'copilot' as const, selector: { kind: 'name' as const, value: context.nativeName }, managedSessionId: context.managedSessionId, cwd },
-    context: { parentCwd: bindings.parentCwd, managedSessionId: bindings.managedSessionId, env: { PI_TODO_PATH: bindings.todoPathLiteral } },
-    skills: context.skills ?? [],
-  };
+  return prepareClaudeJob(definition, params, context, context.env.HOME || homedir());
 }
 
 /** Deliberately narrower than Claude's general ancestor trust: only a verified Git root. */
@@ -191,8 +137,7 @@ export function hasExistingClaudeTrust(home: string, cwd: string): boolean {
   } catch { return false; }
 }
 
-function prepareClaudeJob(definition: NormalizedAgentDefinition, params: NativeJobParams, context: NativeHostContext,
-  bindings: NativeScopeBindings, home: string, mcp: ReturnType<typeof bindNativeMcp>) {
+function prepareClaudeJob(definition: NormalizedAgentDefinition, params: NativeJobParams, context: NativeHostContext, home: string) {
   const policy = definition.native!;
   if (context.env.CLAUDE_CONFIG_DIR || context.env.CLAUDE_CODE_IGNORE_PERSISTED_TRUST) throw new Error('Unsupported Claude trust-store or persisted-trust override');
   if (policy.workspaceTrust !== 'existing') throw new Error('Claude requires verified existing workspace trust');
@@ -201,19 +146,15 @@ function prepareClaudeJob(definition: NormalizedAgentDefinition, params: NativeJ
   if (definition.thinking && !['low', 'medium', 'high', 'xhigh', 'max'].includes(definition.thinking)) throw new Error('Unsupported Claude effort');
   if (!/^\d+\.\d+\.\d+$/.test(policy.runnerVersion)) throw new Error('Claude requires an explicit runner-version');
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(context.nativeName)) throw new Error('Claude requires a host-owned UUID');
-  if (!Array.isArray(policy.nativeTools) || !['manual', 'dontAsk', 'plan'].includes(policy.permissionMode ?? '')) throw new Error('Claude requires native-tools and permission-mode');
-  const supportedTools = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash'];
-  if (policy.nativeTools.some(tool => !supportedTools.includes(tool))) throw new Error('Unsupported Claude native-tools; this slice supports Read, Glob, Grep, Edit, Write and Bash only');
-  for (const rule of [...policy.allow, ...policy.deny]) {
-    const builtin = [...supportedTools, 'Agent'].some(tool => rule === tool || (rule.startsWith(`${tool}(`) && rule.endsWith(')')));
-    const explicitMcp = /^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_-]+$/.test(rule) && Object.keys(mcp).some(name => rule.startsWith(`mcp__${name}__`));
-    if (!builtin && !explicitMcp) throw new Error(`Unsupported Claude native permission rule: ${rule}`);
+  for (const rule of policy.deny) {
+    const builtin = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'Agent']
+      .some(tool => rule === tool || (rule.startsWith(`${tool}(`) && rule.endsWith(')')));
+    if (!builtin) throw new Error(`Unsupported Claude native permission rule: ${rule}`);
   }
   const cwd = realpathSync(resolve(context.parentCwd, params.cwd?.trim() || definition.cwd || '.'));
   if (!statSync(cwd).isDirectory()) throw new Error('Claude cwd must be an existing directory');
   if (!hasExistingClaudeTrust(home, cwd)) throw new Error('Claude print mode requires an existing trusted workspace (canonical cwd or verified repository root); trust was not changed');
   const instructions = [definition.systemPrompt?.text,
-    mcp.tasks ? 'Binding hint: todo(...) examples refer to MCP server tasks, tool todo. Use only its declared actions.' : undefined,
     ...(context.skills ?? []).map(skill => `Skill: ${skill.name}\nBase directory: ${skill.baseDir}\n${skill.body}`)].filter(Boolean).join('\n\n');
   if (Buffer.byteLength(instructions + params.task) > 60 * 1024 || (instructions + params.task).includes('\0')) throw new Error('Claude prompt exceeds 60 KiB or contains NUL; instructions were not truncated');
   const executable = (context.env.PATH ?? '').split(delimiter).filter(isAbsolute).map(dir => join(dir, 'claude')).find(path => {
@@ -230,14 +171,12 @@ function prepareClaudeJob(definition: NormalizedAgentDefinition, params: NativeJ
     'CLAUDE_CODE_DISABLE_CLAUDE_MDS=1', 'CLAUDE_CODE_DISABLE_AUTO_MEMORY=1', 'ENABLE_CLAUDEAI_MCP_SERVERS=false', executable,
     '--print', '--output-format', 'text', '--disable-slash-commands', '--setting-sources', '',
     '--settings', JSON.stringify({ disableAllHooks: true, autoMemoryEnabled: false, disableClaudeAiConnectors: true }),
-    '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: Object.fromEntries(Object.entries(mcp).map(([name, server]) => [name, { type: 'stdio', ...server }])) }),
+    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
     '--model', definition.model, ...(definition.thinking ? ['--effort', definition.thinking] : []),
-    '--tools', policy.nativeTools.join(','), '--permission-mode', policy.permissionMode!, '--permission-prompts', 'none',
+    '--tools', policy.nativeTools!.join(','), '--permission-mode', 'dontAsk', '--permission-prompts', 'none',
     ...policy.allow.flatMap(value => ['--allowedTools', value]), ...policy.deny.flatMap(value => ['--disallowedTools', value]),
     '--system-prompt-snapshot', 'off', ...(instructions ? ['--append-system-prompt', instructions] : []),
-    context.resume ? '--resume' : '--session-id', context.nativeName, '--', params.task];
+    '--session-id', context.nativeName, '--', params.task];
   return { argv, cwd,
-    nativeReference: { runner: 'claude' as const, selector: { kind: 'uuid' as const, value: context.nativeName }, managedSessionId: context.managedSessionId, cwd },
-    context: { parentCwd: bindings.parentCwd, managedSessionId: bindings.managedSessionId, env: { PI_TODO_PATH: bindings.todoPathLiteral } },
-    skills: context.skills ?? [] };
+    nativeReference: { runner: 'claude' as const, selector: { kind: 'uuid' as const, value: context.nativeName }, managedSessionId: context.managedSessionId, cwd } };
 }

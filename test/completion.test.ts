@@ -81,59 +81,59 @@ describe("visible completion sidecars", () => {
 
   it("records the original Bash wrapper before Pi with absolute writers and no PATH lookup", () => {
     const dir = tempDir();
-    const paths = buildVisibleCompletionPaths(dir, "core-start");
-    const startFile = join(dir, "core-start.wrapper-start.json");
+    const paths = buildVisibleCompletionPaths(dir, "rex-start");
+    const startFile = join(dir, "rex-start.wrapper-start.json");
     const marker = join(dir, "pi-started");
     const profileMarker = join(dir, "profile-must-not-run");
     writeFileSync(join(dir, ".bashrc"), `printf profile-loaded > ${JSON.stringify(profileMarker)}\n`);
     const script = buildVisibleWrapperCommand({
-      piCommand: `printf '%s|%s' "$$" "$HC_TERMINAL_ID" > ${JSON.stringify(marker)}`,
-      runId: "core-start", wrapperExitFile: paths.wrapperExit,
+      piCommand: `printf '%s|%s' "$$" "$REX_BLOCK" > ${JSON.stringify(marker)}`,
+      runId: "rex-start", wrapperExitFile: paths.wrapperExit,
       wrapperStartFile: startFile, nodeExecutable: process.execPath,
     });
     // Piped stdin can make Bash source .bashrc; a broken PATH can then recurse in host command-not-found hooks.
-    execFileSync("/bin/bash", ["--noprofile", "--norc", "-e", "-c", script], { stdio: ["ignore", "pipe", "pipe"], timeout: 5000, env: { HOME: dir, PATH: "/no-command-path", HC_TERMINAL_ID: "tchild" } });
+    execFileSync("/bin/bash", ["--noprofile", "--norc", "-e", "-c", script], { stdio: ["ignore", "pipe", "pipe"], timeout: 5000, env: { HOME: dir, PATH: "/no-command-path", REX_BLOCK: "block:child" } });
     assert.equal(existsSync(profileMarker), false, "wrapper fixtures must not source shell startup files");
-    const observed = readWrapperStartRecord(startFile, "core-start", "tchild");
+    const observed = readWrapperStartRecord(startFile, "rex-start", "block:child");
     assert.equal(observed.ok, true);
     if (!observed.ok) return;
     const start = observed.value;
     assert.equal(start.version, 1);
-    assert.equal(start.runId, "core-start");
+    assert.equal(start.runId, "rex-start");
     assert.ok(Number.isSafeInteger(start.wrapperPid) && start.wrapperPid > 0);
-    assert.equal(start.address, "tchild");
+    assert.equal(start.address, "block:child");
     assert.ok(Number.isFinite(Date.parse(start.observedAt)));
     assert.equal(statSync(startFile).mode & 0o777, 0o600);
-    assert.equal(readFileSync(marker, "utf8"), `${start.wrapperPid}|tchild`);
-    assert.equal(readWrapperExitRecord(paths.wrapperExit, "core-start").ok, true);
+    assert.equal(readFileSync(marker, "utf8"), `${start.wrapperPid}|block:child`);
+    assert.equal(readWrapperExitRecord(paths.wrapperExit, "rex-start").ok, true);
   });
 
   it("validates wrapper-start run/address/PID identity and bounds", () => {
     const file = join(tempDir(), "start.json");
-    assert.equal(readWrapperStartRecord(file, "r", "t2").reason, "missing");
-    const base = { version: 1, runId: "r", wrapperPid: 12, address: "t2", observedAt: new Date().toISOString() };
+    assert.equal(readWrapperStartRecord(file, "r", "block:child").reason, "missing");
+    const base = { version: 1, runId: "r", wrapperPid: 12, address: "block:child", observedAt: new Date().toISOString() };
     for (const [change, reason] of [
       [{ version: 2 }, "invalid"], [{ runId: "other" }, "wrong-id"],
-      [{ address: "t3" }, "wrong-id"], [{ wrapperPid: 0 }, "invalid"],
+      [{ address: "block:other" }, "wrong-id"], [{ wrapperPid: 0 }, "invalid"],
       [{ observedAt: "yesterday" }, "invalid"],
     ] as const) {
       writeFileSync(file, JSON.stringify({ ...base, ...change }));
-      assert.equal(readWrapperStartRecord(file, "r", "t2").reason, reason);
+      assert.equal(readWrapperStartRecord(file, "r", "block:child").reason, reason);
     }
     writeFileSync(file, " ".repeat(64 * 1024 + 1));
-    assert.equal(readWrapperStartRecord(file, "r", "t2").reason, "invalid");
+    assert.equal(readWrapperStartRecord(file, "r", "block:child").reason, "invalid");
   });
 
-  it("does not start Pi without a valid child Core identity", () => {
+  it("does not start Pi without a valid child Rex identity", () => {
     const dir = tempDir();
     const marker = join(dir, "pi-must-not-start");
     for (const identity of ["", "parent-invented-id"]) {
       const script = buildVisibleWrapperCommand({
         piCommand: `printf started > ${JSON.stringify(marker)}`,
-        runId: "invalid-core", wrapperExitFile: join(dir, "exit.json"),
+        runId: "invalid-rex", wrapperExitFile: join(dir, "exit.json"),
         wrapperStartFile: join(dir, "start.json"), nodeExecutable: process.execPath,
       });
-      assert.throws(() => execFileSync("/bin/bash", ["--noprofile", "--norc", "-c", script], { stdio: ["ignore", "pipe", "pipe"], timeout: 5000, env: { HC_TERMINAL_ID: identity } }));
+      assert.throws(() => execFileSync("/bin/bash", ["--noprofile", "--norc", "-c", script], { stdio: ["ignore", "pipe", "pipe"], timeout: 5000, env: { REX_BLOCK: identity } }));
       assert.throws(() => readFileSync(marker));
     }
   });
@@ -148,7 +148,7 @@ describe("visible completion sidecars", () => {
       runId: "blocked", wrapperExitFile: join(dir, "exit.json"),
       wrapperStartFile: join(blocked, "start.json"), nodeExecutable: process.execPath,
     });
-    assert.throws(() => execFileSync("/bin/bash", ["--noprofile", "--norc", "-c", script], { stdio: ["ignore", "pipe", "pipe"], timeout: 5000, env: { HC_TERMINAL_ID: "tchild" } }));
+    assert.throws(() => execFileSync("/bin/bash", ["--noprofile", "--norc", "-c", script], { stdio: ["ignore", "pipe", "pipe"], timeout: 5000, env: { REX_BLOCK: "block:child" } }));
     assert.throws(() => readFileSync(marker));
   });
 
@@ -156,10 +156,10 @@ describe("visible completion sidecars", () => {
     const dir = tempDir(); const paths = buildVisibleCompletionPaths(dir, "quoted run");
     const marker = join(dir, "marker ' with spaces"); const fixture = join(dir, "fixture ' script.sh");
     writeFileSync(fixture, `#!/bin/sh\nprintf done > ${JSON.stringify(marker)}\nexit 143\n`); chmodSync(fixture, 0o700);
-    const script = buildVisibleWrapperCommand({ piCommand: JSON.stringify(fixture), runId: "quoted run", wrapperExitFile: paths.wrapperExit, terminalSentinel: "diagnostic only" });
-    let status = 0; let output = "";
-    try { output = execFileSync("/bin/bash", ["--noprofile", "--norc", "-e", "-c", script], { stdio: ["ignore", "pipe", "pipe"], timeout: 5000, encoding: "utf8" }); } catch (error: any) { status = error.status; output = error.stdout; }
-    assert.equal(status, 143); assert.equal(output.trim(), "diagnostic only"); assert.equal(readFileSync(marker, "utf8"), "done");
+    const script = buildVisibleWrapperCommand({ piCommand: JSON.stringify(fixture), runId: "quoted run", wrapperExitFile: paths.wrapperExit, wrapperStartFile: join(dir, "wrapper start.json"), nodeExecutable: process.execPath });
+    let status = 0;
+    try { execFileSync("/bin/bash", ["--noprofile", "--norc", "-e", "-c", script], { stdio: ["ignore", "pipe", "pipe"], timeout: 5000, env: { REX_BLOCK: "block:fixture" } }); } catch (error: any) { status = error.status; }
+    assert.equal(status, 143); assert.equal(readFileSync(marker, "utf8"), "done");
     const result = readWrapperExitRecord(paths.wrapperExit, "quoted run"); assert.equal(result.ok, true);
     if (result.ok) assert.deepEqual(result.value.exit, { kind: "shell", shellStatus: 143 });
     assert.equal(statSync(paths.wrapperExit).mode & 0o777, 0o600);

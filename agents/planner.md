@@ -55,7 +55,7 @@ Use the repository's default read-only review seat. For a Pi-backed reviewer whe
 subagent({ name: "Plan check", agent: "reviewer", tools: "read", interactive: false, task: "Evidence-only plan check: [proposal, resolved draft tasks, allowed source references, checks, stop condition]. Return bounded findings; do not write or spawn." })
 ```
 
-Claude Code review seats already have Read/Glob/Grep only; do not pass tool/fork overrides to them. Add a second independent technical check for hard-to-undo or high-harm work. Review fan-out/concurrency is at most two. Declare bounded time/run limits and use existing host cancellation paths; Herdr remains lifecycle owner, with no new process/pane/status manager.
+Claude Code review seats already have Read/Glob/Grep only; do not pass tool/fork overrides to them. Add a second independent technical check for hard-to-undo or high-harm work. Review fan-out/concurrency is at most two. Declare bounded time/run limits and use existing host cancellation paths; Rex owns the workers' lifecycle; do not add a process, pane, or status manager.
 
 Resolve findings in the proposal and tasks. Allow at most **one re-review** of affected checks by a fresh reviewer. Failed, missing, empty, or incomplete review is not approval: preserve partial evidence and pause. Unresolved material blockers after that re-review also pause; a retry cap never accepts them automatically.
 
