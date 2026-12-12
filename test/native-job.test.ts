@@ -13,7 +13,7 @@ const context = { parentCwd: '/absent', managedSessionId: 'managed-1',
   nativeName: 'a1234567-1234-4567-8123-123456789abc', env: { PATH: '' } };
 
 test('retired native runner and broader Claude policies fail before workspace or executable lookup', () => {
-  assert.throws(() => prepareNativeJob({ ...definition, runner: 'copilot' }, params, context), /restricted Claude policy/);
+  assert.throws(() => prepareNativeJob({ ...definition, runner: 'copilot' }, params, context), /unsupported Rex native runner/i);
   for (const native of [
     { ...policy, nativeTools: ['Read', 'Edit'] },
     { ...policy, permissionMode: 'manual' as const },

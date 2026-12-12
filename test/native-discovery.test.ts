@@ -18,6 +18,16 @@ test('native discovery rejects project policy and frontmatter origin spoofing', 
   writeFileSync(join(roots[2].path, 'worker.md'), native.replace('runner: claude', 'origin: global-user\nrunner: claude'));
   assert.throws(() => api.discoverAgentDefinitions(roots, 'worker'), /project|trusted|origin/i);
 }));
+test('version policy is trusted native metadata, not a Pi override', () => fixture(roots => {
+  const path = join(roots[1].path, 'worker.md');
+  writeFileSync(path, native.replace('runner-version: 2.1.325', 'runner-version: 2.1.325\nrunner-version-policy: patch-floor'));
+  assert.equal(api.discoverAgentDefinitions(roots, 'worker')[0].definition.metadata['runner-version-policy'], 'patch-floor');
+  writeFileSync(path, native.replace('runner-version: 2.1.325', 'runner-version: 2.1.325\nrunner-version-policy: anything'));
+  assert.throws(() => api.discoverAgentDefinitions(roots, 'worker'), /runner-version-policy/);
+  writeFileSync(join(roots[2].path, 'pi-only.md'), '---\nname: pi-only\nrunner-version-policy: patch-floor\n---\nPi');
+  assert.throws(() => api.discoverAgentDefinitions(roots, 'pi-only'), /requires runner: claude or agy/);
+}));
+
 test('native discovery rejects a project Pi shadow rather than losing native policy', () => fixture(roots => {
   writeFileSync(join(roots[1].path, 'worker.md'), native);
   writeFileSync(join(roots[2].path, 'worker.md'), '---\nname: worker\n---\nProject worker');

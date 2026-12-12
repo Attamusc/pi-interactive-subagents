@@ -40,6 +40,7 @@ name: rex-smoke-claude
 description: Offline native reviewer fixture
 runner: claude
 runner-version: 2.1.325
+runner-version-policy: patch-floor
 workspace-trust: existing
 model: sonnet
 auto-exit: true
@@ -53,12 +54,12 @@ Return fixture findings.
 `);
   for (const [runner, version] of [["claude", "2.1.325"], ["agy", "1.5.25"]]) {
     const name = `rex-smoke-delegated-${runner}`;
-    writeFileSync(join(agent, "agents", `${name}.md`), `---\nname: ${name}\nrunner: ${runner}\npermission-policy: harness\nrunner-version: ${version}\nmodel: fixture-model\nauto-exit: true\ninteractive: false\n---\nUse native permissions.\n`);
+    writeFileSync(join(agent, "agents", `${name}.md`), `---\nname: ${name}\nrunner: ${runner}\npermission-policy: harness\nrunner-version: ${version}\nrunner-version-policy: patch-floor\nmodel: fixture-model\nauto-exit: true\ninteractive: false\n---\nUse native permissions.\n`);
   }
   const fixtureTrust = { hasTrustDialogAccepted: true };
   writeFileSync(join(home, ".claude.json"), JSON.stringify({ projects: { [work]: fixtureTrust, ...(council && { [snapshot]: fixtureTrust }) } }));
   writeFileSync(join(bin, "claude"), `#!/bin/bash
-if [[ "$1" = --version ]]; then printf '2.1.325 (Claude Code)\n'; exit; fi
+if [[ "$1" = --version ]]; then printf '2.1.346 (Claude Code)\n'; exit; fi
 if [[ "$*" = *'--output-format json'* ]]; then
   [[ "$*" != *'--tools '* && "$*" != *'--mcp-config '* && "$*" != *'--permission-mode '* ]] || exit 94
   if [[ "\${@: -1}" = *'Read the frozen council fixture at revision '* ]]; then
@@ -75,7 +76,7 @@ printf '  native fixture finding\n\n'
 printf '  native fixture stderr\n\n' >&2
 `, { mode: 0o700 });
   writeFileSync(join(bin, "agy"), `#!/bin/bash
-if [[ "$1" = --version ]]; then printf '1.5.25\\n'; exit; fi
+if [[ "$1" = --version ]]; then printf '1.5.30\\n'; exit; fi
 [[ "$*" = *'{"useG1Credits":false}'* && "$*" = *'--print-timeout 1800s'* && "$*" != *'--mode '* && "$*" != *'--dangerously-skip-permissions'* ]] || exit 96
 if [[ "\${@: -1}" = *'Read the frozen council fixture at revision '* ]]; then
   exec node "$PI_TEST_COUNCIL_PEER" agy "\${@: -1}"
@@ -282,6 +283,7 @@ printf '%s\\n' '{"status":"SUCCESS","response":"AGY delegated marker"}'
       assert.equal(target?.runner, runner);
       assert.equal(target.configuredModel, model);
       assert.equal(target.status, "preflight_required");
+      if (runner === "claude" || runner === "agy") assert.equal(target.runnerVersionPolicy, "patch-floor");
     }
     assert.ok(catalog.piModels.some(model => model.provider === "rex-smoke" && model.model === "probe"));
     assert.deepEqual(blocks(), [anchor]);
