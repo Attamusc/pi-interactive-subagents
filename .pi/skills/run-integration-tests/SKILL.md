@@ -27,7 +27,7 @@ PI_SUBAGENT_REX_BIN=/absolute/path/to/rex \
 node --test test/integration/rex-live.test.ts
 ```
 
-Add `PI_TEST_REX_DELEGATED_DEADLINE=1` to verify the actual native harness deadline and removal. Add `PI_TEST_REX_COUNCIL=1` to verify the offline council on Linux with `/usr/bin/bwrap`, available user namespaces and a Git checkout of the fixture revision. The council test checks distinct routes, a common frozen snapshot and a rejected write; it does not certify live provider access or production confinement.
+Add `PI_TEST_REX_DELEGATED_DEADLINE=1` to verify the actual native harness deadline and removal. Add `PI_TEST_REX_COUNCIL=1` to run the Linux multi-runner fixture with `/usr/bin/bwrap`, available user namespaces and a Git checkout of the fixture revision. It calls the dispatcher directly without loading a skill, and checks distinct routes, a common frozen snapshot and a rejected write. It does not certify live provider access or production confinement.
 
 ## Managed remote ACP fixture
 
