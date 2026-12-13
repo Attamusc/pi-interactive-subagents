@@ -1,13 +1,21 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 describe("package hygiene", () => {
+  it("declares the ACP SDK's Zod peer for Pi installs that omit peers", () => {
+    const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    const lock = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
+    assert.ok(manifest.dependencies.zod, "Pi does not install the ACP SDK's peer dependencies");
+    assert.equal(lock.packages[""].dependencies.zod, manifest.dependencies.zod);
+    assert.notEqual(lock.packages["node_modules/zod"].peer, true);
+  });
+
   it("packs runtime sources without Jujutsu metadata", () => {
     const output = execFileSync("npm", ["pack", "--dry-run", "--json"], {
       cwd: root,
