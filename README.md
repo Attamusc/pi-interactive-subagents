@@ -215,12 +215,6 @@ Call `subagent_capabilities({ search: "claude" })` before choosing a route. The 
 
 `preflight_required` means a target is configured with no known local blocker. It does **not** prove availability: launch still checks Rex identity, workspace trust, native runner version, and supported controls. The catalog does not run configured executables or connect to an ACP socket. An ACP profile whose model cannot be determined without a connection reports it as unknown. Provider-route names identify configured routes, not the model actually executed, and permission policies aren't proof of read-only filesystem isolation.
 
-## Read-only council
-
-`/skill:council` coordinates three approved, distinct provider routes through the normal subagent dispatcher. Each must see the same frozen revision behind a host-enforced read-only boundary. The skill attributes each result or blocker to its launch receipt and never substitutes a provider. It doesn't create a sandbox or grant access to a provider.
-
-The offline Linux fixture exercises Pi, Claude and AGY routes with a private Rex server and a read-only Bubblewrap mount. Set `PI_TEST_REX_COUNCIL=1` alongside the usual `PI_TEST_REX_LIVE=1`, `PI_TEST_PI_BIN` and `PI_SUBAGENT_REX_BIN` inputs to run `node --test test/integration/rex-live.test.ts`. It uses fake native CLIs and an offline Pi provider, not live model accounts.
-
 ## Headless ACP profiles
 
 Native Claude and AGY definitions keep their existing one-shot Rex runner and policy checks. ACP is a separate opt-in: a `command` profile starts one detached worker on the parent’s local Rex server or an explicitly configured remote Rex server. A `socket` profile connects to an externally managed worker. Managed local ACP requires a local Rex parent; managed remote ACP and external sockets do not require `REX_BLOCK`.
