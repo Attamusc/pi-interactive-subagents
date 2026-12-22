@@ -139,13 +139,14 @@ export async function waitForVisibleCompletion(params: {
       try { entries = getNewEntries(params.sessionFile, params.transcriptStartLine); }
       catch { transcriptError = "Subagent transcript could not be read or parsed; findings are unavailable."; }
       const assistant = extractLatestAssistantOutput(entries);
-      const explicitDoneSummary =
-        assistant.output === "" && params.state.core.completionIntent?.reason === "done"
-          ? findLastAssistantMessage(entries) ?? ""
-          : assistant.output;
+      const payload = params.state.payload;
+      let output = assistant.output;
+      if (params.state.core.completionIntent?.reason === "done" && payload?.kind === "done") {
+        output = payload.summary ?? (output || findLastAssistantMessage(entries) || "");
+      }
       const payloadError = params.state.payload?.kind === "error" ? params.state.payload.errorMessage : undefined;
       const completion = projectAgentRunCompletion(params.state.core, {
-        output: explicitDoneSummary,
+        output,
         errorMessage: payloadError ?? assistant.errorMessage,
         sessionRef: params.sessionRef,
       });

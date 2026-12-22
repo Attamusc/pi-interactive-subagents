@@ -135,7 +135,8 @@ export default function (pi) {
               // Install the watcher first so a release just after the check cannot be missed.
               check();
             });
-            speak(owner === "root" ? "parent ready" : `REX_RESULT_${owner}`);
+            if (owner === "Background") callTool("subagent_done", { summary: "REX_RESULT_Background" });
+            else speak(owner === "root" ? "parent ready" : `REX_RESULT_${owner}`);
           }
           stream.push({ type: "done", reason: result.stopReason, message: result });
         } catch (error) {

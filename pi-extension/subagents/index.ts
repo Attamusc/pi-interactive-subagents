@@ -1631,8 +1631,8 @@ async function launchSubagent(
     ? "Complete your task autonomously."
     : "Complete your task. When finished, call the subagent_done tool. The user can interact with you at any time.";
   const summaryInstruction = agentDefs?.autoExit
-    ? "Your FINAL assistant message should summarize what you accomplished."
-    : "Your FINAL assistant message (before calling subagent_done or before the user exits) should summarize what you accomplished.";
+    ? "Finish with your result in a final assistant message. You will exit automatically; no subagent_done call is needed."
+    : "Return your result as assistant text before exiting, or pass a short summary to subagent_done if you only called tools.";
   const denySet = resolveDenyTools(agentDefs);
   const launchPolicySeed = createLaunchPolicySeed({
     agent: params.agent,

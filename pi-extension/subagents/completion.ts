@@ -12,6 +12,7 @@ import { shellEscape } from "./shell.ts";
 const MAX_SIDECAR_BYTES = 64 * 1024;
 const MAX_FACTS = 16;
 const MAX_STRING = 4096;
+export const MAX_DONE_SUMMARY = MAX_STRING;
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$/;
 const FACT_KINDS = new Set(["completion-requested", "agent-ended", "agent-settled", "session-shutdown", "progress"]);
 const COMPLETION_REASONS = new Set<CompletionReason>(["done", "auto-exit", "ping", "agent-error"]);
@@ -25,7 +26,7 @@ export type ChildCompletionFactInput =
   | { kind: "progress"; activity?: string; estimated: boolean };
 
 export type CompletionPayload =
-  | { kind: "done" }
+  | { kind: "done"; summary?: string }
   | { kind: "ping"; name: string; message: string }
   | { kind: "error"; errorMessage: string; stopReason: "error" };
 
@@ -77,12 +78,14 @@ function object(value: unknown): Record<string, unknown> | null { return value !
 function validPayload(value: unknown): value is CompletionPayload {
   const payload = object(value);
   if (!payload || typeof payload.kind !== "string") return false;
-  if (payload.kind === "done") return true;
+  if (payload.kind === "done") return payload.summary === undefined || (validString(payload.summary) && payload.summary.trim() !== "");
   if (payload.kind === "ping") return validString(payload.name) && validString(payload.message);
   return payload.kind === "error" && validString(payload.errorMessage) && payload.stopReason === "error";
 }
 function payloadMatches(reason: CompletionReason, payload: CompletionPayload): boolean {
-  return reason === "ping" ? payload.kind === "ping" : reason === "agent-error" ? payload.kind === "error" : payload.kind === "done";
+  if (reason === "ping") return payload.kind === "ping";
+  if (reason === "agent-error") return payload.kind === "error";
+  return payload.kind === "done" && (reason === "done" || payload.summary === undefined);
 }
 function validateFact(value: unknown, runId: string, sourceId: string): value is ChildCompletionFact {
   const fact = object(value);

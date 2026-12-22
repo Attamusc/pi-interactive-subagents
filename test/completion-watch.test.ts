@@ -92,11 +92,51 @@ describe("visible parent completion observer", () => {
     assert.equal(observeVisibleCompletion({ state: f.state, childSnapshotFile: f.paths.childSnapshot, wrapperExitFile: f.paths.wrapperExit }).terminal, true);
   });
 
-  it("returns the preceding summary when explicit done is a tool-only assistant message", async () => {
+  it("delivers an explicit receipt even when the child only called tools", async () => {
     const f = fixture();
+    const summary = "RECEIPT-74: build and test available";
+    writeFileSync(f.sessionFile, JSON.stringify({ type: "message", message: {
+      role: "assistant", content: [{ type: "toolCall", name: "subagent_done", arguments: { summary } }],
+    } }) + "\n");
+    f.recorder.record({ kind: "completion-requested", reason: "done" }, { kind: "done", summary });
+    const params = { state: f.state, childSnapshotFile: f.paths.childSnapshot, wrapperExitFile: f.paths.wrapperExit };
+    assert.equal(observeVisibleCompletion(params).terminal, false);
+    f.recorder.record({ kind: "agent-settled" });
+    writeWrapper(f.paths, "run");
+    const result = await waitForVisibleCompletion({
+      ...params, sessionFile: f.sessionFile, transcriptStartLine: 0, signal: new AbortController().signal, interval: 1,
+    });
+    assert.equal(result.completion.output, summary);
+    assert.equal(result.completion.errorMessage, undefined);
+  });
+
+  it("prefers an explicit handoff over earlier prose and allows an empty legacy finish", async () => {
+    for (const summary of ["Final receipt", undefined]) {
+      const f = fixture();
+      if (summary) {
+        writeFileSync(f.sessionFile, JSON.stringify({ type: "message", message: {
+          role: "assistant", content: [{ type: "text", text: "Earlier progress" }],
+        } }) + "\n");
+      }
+      f.recorder.record({ kind: "completion-requested", reason: "done" },
+        summary ? { kind: "done", summary } : { kind: "done" });
+      f.recorder.record({ kind: "agent-settled" });
+      writeWrapper(f.paths, "run");
+      const result = await waitForVisibleCompletion({
+        state: f.state, childSnapshotFile: f.paths.childSnapshot, wrapperExitFile: f.paths.wrapperExit,
+        sessionFile: f.sessionFile, transcriptStartLine: 0, signal: new AbortController().signal, interval: 1,
+      });
+      assert.equal(result.completion.output, summary ?? "");
+      assert.equal(result.completion.errorMessage, undefined);
+    }
+  });
+
+  it("returns the full long report before an argument-free explicit done", async () => {
+    const f = fixture();
+    const review = "FINAL REVIEW\n".repeat(1000);
     writeFileSync(f.sessionFile, [
       { type: "session", id: "session-1" },
-      { type: "message", id: "summary", message: { role: "assistant", content: [{ type: "text", text: "FINAL REVIEW" }] } },
+      { type: "message", id: "summary", message: { role: "assistant", content: [{ type: "text", text: review }] } },
       { type: "message", id: "done", message: { role: "assistant", content: [{ type: "toolCall", name: "subagent_done", arguments: {} }] } },
     ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
     f.recorder.record({ kind: "completion-requested", reason: "done" }, { kind: "done" });
@@ -112,7 +152,7 @@ describe("visible parent completion observer", () => {
       signal: new AbortController().signal,
       interval: 1,
     });
-    assert.equal(result.completion.output, "FINAL REVIEW");
+    assert.equal(result.completion.output, review);
     assert.equal(result.completion.errorMessage, undefined);
   });
 
