@@ -317,6 +317,17 @@ describe("child completion lifecycle hooks", { concurrency: 1 }, () => {
     } finally { h.cleanup(); }
   });
 
+  it("records an optional explicit handoff before shutdown", async () => {
+    const h = createHarness({ autoExit: true });
+    try {
+      const summary = "Seshat exit 0; receipt verified.";
+      const result = await execute(h.tools.get("subagent_done"), { summary }, h.ctx);
+      assert.deepEqual(h.snapshot().completionPayload, { kind: "done", summary });
+      assert.equal(h.shutdowns(), 1);
+      assert.equal(result.terminate, true);
+    } finally { h.cleanup(); }
+  });
+
   it("does not auto-exit at agent_end and exits only after autonomous settlement", () => {
     const h = createHarness({ autoExit: true });
     try {

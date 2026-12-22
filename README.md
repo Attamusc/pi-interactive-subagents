@@ -92,6 +92,8 @@ Multiple subagents run concurrently — each steers its result back independentl
 
 Completion messages render with a colored background and are expandable with `Ctrl+O` to show the full summary and session file path.
 
+For Pi children, finish an autonomous task with normal assistant text. For explicit completion, `subagent_done({})` returns the last assistant text from this run, including long reports. If the child only called tools, use e.g. `subagent_done({ summary: "Build passed; 18 checks passed. Report: reports/build.md" })`. This optional nonblank handoff (up to 4,096 UTF-16 code units) replaces earlier prose; it does not limit normal responses. Without either form of text the parent receives a no-output notice, not raw tool logs. A handoff is not proof of process exit.
+
 ### In-progress status updates
 
 The widget tracks each Pi-backed sub-agent from a child-written runtime snapshot and labels it with a coarse state:

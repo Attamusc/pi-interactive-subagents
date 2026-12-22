@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "@sinclair/typebox";
 import { createSubagentActivityRecorder } from "./activity.ts";
-import { createChildCompletionRecorder } from "./completion.ts";
+import { createChildCompletionRecorder, MAX_DONE_SUMMARY } from "./completion.ts";
 import { getDirectChildCount, setDirectChildCountObserver } from "./ownership.ts";
 import {
   buildSkillBootstrappedInput,
@@ -403,11 +403,15 @@ export default function (pi: ExtensionAPI) {
     name: "subagent_done",
     label: "Subagent Done",
     description:
-      "Call this tool when you have completed your task. " +
-      "It will close this session and return your results to the main session. " +
-      "Your LAST assistant message before calling this becomes the summary returned to the caller.",
-    parameters: Type.Object({}),
-    async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+      "Close this session. If you only called tools, pass a short summary of the result or blocker. " +
+      "Omit summary to return your last assistant text in full. Tool output is not forwarded.",
+    parameters: Type.Object({
+      summary: Type.Optional(Type.String({
+        description: "Explicit handoff instead of earlier prose. For long results, give the key outcome and artifact path.",
+        maxLength: MAX_DONE_SUMMARY, pattern: "\\S",
+      })),
+    }),
+    async execute(_toolCallId, { summary }, _signal, _onUpdate, ctx) {
       const directChildCount = getDirectChildCount();
       if (directChildCount > 0) {
         return {
@@ -419,7 +423,8 @@ export default function (pi: ExtensionAPI) {
         };
       }
 
-      completionRecorder.record({ kind: "completion-requested", reason: "done" }, { kind: "done" });
+      completionRecorder.record({ kind: "completion-requested", reason: "done" },
+        summary === undefined ? { kind: "done" } : { kind: "done", summary });
       explicitCompletionRequested = true;
       recorder.subagentDone();
       ctx.shutdown();

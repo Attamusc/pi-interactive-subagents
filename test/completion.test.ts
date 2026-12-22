@@ -41,6 +41,20 @@ describe("visible completion sidecars", () => {
     assert.ok(readFileSync(paths.childSnapshot, "utf8").includes("agent-settled"));
   });
 
+  it("accepts bounded handoffs only on explicit done", () => {
+    const snapshotFile = join(tempDir(), "receipt.json");
+    const recorder = createChildCompletionRecorder({ runId: "run", childPid: 42, sessionFile: "/s", snapshotFile });
+    const done = { kind: "completion-requested", reason: "done" } as const;
+    for (const summary of ["", "  ", "x".repeat(4097)]) {
+      assert.throws(() => recorder.record(done, { kind: "done", summary }), /payload/);
+    }
+    assert.throws(() => recorder.record({ ...done, reason: "auto-exit" }, { kind: "done", summary: "unexpected" }), /payload/);
+    const snapshot = recorder.record(done, { kind: "done", summary: "x".repeat(4096) });
+    assert.equal(readChildCompletionSnapshot(snapshotFile, "run").ok, true);
+    writeFileSync(snapshotFile, JSON.stringify({ ...snapshot, completionPayload: { kind: "done", summary: 42 } }));
+    assert.equal(readChildCompletionSnapshot(snapshotFile, "run").ok, false);
+  });
+
   it("bounds latest facts while explicit intent remains nonterminal when folded into core", () => {
     const paths = buildVisibleCompletionPaths(tempDir(), "bounded");
     const recorder = createChildCompletionRecorder({ runId: "bounded", childPid: 7, sessionFile: "/s", snapshotFile: paths.childSnapshot });
